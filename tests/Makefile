@@ -24,6 +24,7 @@ test-driver: up
 
 test-lakesql: up
 	cd .. && ./cli/test.sh
+	cd .. && QUERY_RESULT_FORMAT=arrow ./cli/test.sh
 
 prepare-bindings-python:
 	if [ -n "$$CI" ]; then \

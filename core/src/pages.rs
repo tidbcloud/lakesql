@@ -75,6 +75,8 @@ pub struct Pages {
     client: Arc<APIClient>,
     first_page: Option<Page>,
     need_progress: bool,
+    // Match what the submission negotiated, even if its first response was JSON.
+    accept_arrow: bool,
 
     next_page_future: Option<PageFut>,
     node_id: Option<String>,
@@ -91,9 +93,27 @@ impl Pages {
         record_batches: Vec<RecordBatch>,
         need_progress: bool,
     ) -> Result<Self> {
+        let accept_arrow = client.accepts_arrow();
+        Self::new_with_format(
+            client,
+            first_response,
+            record_batches,
+            need_progress,
+            accept_arrow,
+        )
+    }
+
+    pub(crate) fn new_with_format(
+        client: Arc<APIClient>,
+        first_response: QueryResponse,
+        record_batches: Vec<RecordBatch>,
+        need_progress: bool,
+        accept_arrow: bool,
+    ) -> Result<Self> {
         let mut s = Self {
             query_id: first_response.id.clone(),
             need_progress,
+            accept_arrow,
             client,
             next_page_future: None,
             node_id: first_response.node_id.clone(),
@@ -206,8 +226,11 @@ impl Stream for Pages {
                     let next_uri = next_uri.clone();
                     let query_id = self.query_id.clone();
                     let node_id = self.node_id.clone();
+                    let accept_arrow = self.accept_arrow;
                     self.next_page_future = Some(Box::pin(async move {
-                        client.query_page(&query_id, &next_uri, &node_id).await
+                        client
+                            .query_page_with_format(&query_id, &next_uri, &node_id, accept_arrow)
+                            .await
                     }));
                     self.poll_next(cx)
                 }

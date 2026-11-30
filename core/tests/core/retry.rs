@@ -463,9 +463,25 @@ async fn login_not_found_is_an_error() {
 }
 
 #[tokio::test]
-async fn arrow_is_available_with_login_disabled() {
-    let handler: Arc<ResponseHandler> =
-        Arc::new(|_, _| (200, "application/json", ok_query_response("42")));
+async fn pagination_keeps_the_requested_result_format_with_login_disabled() {
+    let page_uri = "/v1/query/query-id/page/1";
+    let handler: Arc<ResponseHandler> = Arc::new(move |idx, req| {
+        let body = match idx {
+            0 | 2 => {
+                assert_eq!(
+                    (req.method.as_str(), req.path.as_str()),
+                    ("POST", "/v1/query")
+                );
+                query_response_with_next_uri("first", page_uri)
+            }
+            1 | 3 => {
+                assert_eq!((req.method.as_str(), req.path.as_str()), ("GET", page_uri));
+                ok_query_response("42")
+            }
+            _ => panic!("unexpected request: {req:?}"),
+        };
+        (200, "application/json", body)
+    });
     let (port, requests, server) = spawn_test_server(handler);
     let dsn = build_dsn(port, 1, "presign=off&query_result_format=arrow");
     let client = APIClient::new(&dsn, None).await.unwrap();
@@ -476,11 +492,11 @@ async fn arrow_is_available_with_login_disabled() {
         .unwrap();
 
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(requests.iter().all(|req| req.path == "/v1/query"));
+    assert_eq!(requests.len(), 4);
     let arrow = Some("application/vnd.apache.arrow.stream");
-    assert_eq!(requests[0].accept.as_deref(), arrow);
-    assert_ne!(requests[1].accept.as_deref(), arrow);
+    for (req, expect_arrow) in requests.iter().zip([true, true, false, false]) {
+        assert_eq!(req.accept.as_deref() == arrow, expect_arrow, "{req:?}");
+    }
     server.abort();
 }
 
