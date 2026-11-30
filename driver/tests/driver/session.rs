@@ -39,10 +39,6 @@ async fn set_timezone() {
 #[tokio::test]
 async fn set_timezone_with_dsn() {
     let dsn = option_env!("TEST_LAKE_DSN").unwrap_or(DEFAULT_DSN);
-    if dsn.starts_with("lake+flight://") {
-        // skip dsn variable test for flight
-        return;
-    }
     let client = Client::new(format!("{dsn}&timezone=Europe/London"));
     let conn = client.get_conn().await.unwrap();
 
@@ -56,9 +52,6 @@ async fn set_timezone_with_dsn() {
 #[tokio::test]
 async fn change_password_and_reconnect() {
     let dsn = option_env!("TEST_LAKE_DSN").unwrap_or(DEFAULT_DSN);
-    if dsn.starts_with("lake+flight://") {
-        return;
-    }
     let client = Client::new(dsn.to_string());
     let conn = client.get_conn().await.unwrap();
     let n = conn.exec("drop user if exists u1 ").await.unwrap();

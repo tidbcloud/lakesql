@@ -21,12 +21,9 @@ test-core: up
 
 test-driver: up
 	cargo test --test driver
-	TEST_LAKE_DSN=lake+flight://root:@localhost:8900/default?sslmode=disable\&presign_allow_private=true cargo test --features flight-sql --test driver
 
 test-lakesql: up
-	cd .. && ./cli/test.sh http
-	cd .. && ./cli/test.sh flight
-	QUERY_RESULT_FORMAT=arrow cd .. && ./cli/test.sh http
+	cd .. && ./cli/test.sh
 
 prepare-bindings-python:
 	if [ -n "$$CI" ]; then \

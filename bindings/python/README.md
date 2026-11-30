@@ -118,7 +118,7 @@ even on a SQL error. If the driver knows the request was never sent, it restores
 the previous ID unless another query has already updated it.
 
 The value is connection-wide and can change during concurrent queries. It is
-`None` before the first query and always `None` for FlightSQL.
+`None` before the first query.
 
 ```python
 # Get the latest query ID, including failed submissions

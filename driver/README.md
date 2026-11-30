@@ -1,6 +1,6 @@
 # TiDB Cloud Lake Driver
 
-TiDB Cloud Lake unified SQL client for RestAPI and FlightSQL
+TiDB Cloud Lake REST SQL client
 
 [![crates.io](https://img.shields.io/crates/v/lake-driver.svg)](https://crates.io/crates/lake-driver)
 ![License](https://img.shields.io/crates/l/lake-driver.svg)

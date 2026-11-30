@@ -21,7 +21,6 @@ Usage: lakesql [OPTIONS]
 
 Options:
       --help                       Print help information
-      --flight                     Using flight sql protocol, ignored when --dsn is set
       --tls <TLS>                  Enable TLS, ignored when --dsn is set [possible values: true, false]
   -h, --host <HOST>                TiDB Cloud Lake Server host, Default: 127.0.0.1, ignored when --dsn is set
   -P, --port <PORT>                TiDB Cloud Lake Server port, Default: 8000, ignored when --dsn is set
@@ -93,7 +92,7 @@ Bye~
 ### StdIn Pipe
 
 ```bash
-❯ echo "select number from numbers(3)" | lakesql -h localhost --port 8900 --flight
+❯ echo "select number from numbers(3)" | lakesql --dsn 'lake://root:@localhost:8000/?sslmode=disable'
 0
 1
 2

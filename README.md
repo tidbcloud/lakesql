@@ -6,7 +6,7 @@ TiDB Cloud Lake Native Client in Rust
 
 - [**core**](core): TiDB Cloud Lake RestAPI Rust Client
 
-- [**driver**](driver): TiDB Cloud Lake SQL Client for both RestAPI and FlightSQL in Rust
+- [**driver**](driver): TiDB Cloud Lake REST SQL client in Rust
 
 - [**cli**](cli): TiDB Cloud Lake Native CLI
 
@@ -132,7 +132,6 @@ Usage: lakesql [OPTIONS]
 
 Options:
       --help                       Print help information
-      --flight                     Using flight sql protocol, ignored when --dsn is set
       --tls <TLS>                  Enable TLS, ignored when --dsn is set [possible values: true, false]
   -h, --host <HOST>                TiDB Cloud Lake Server host, Default: 127.0.0.1, ignored when --dsn is set
   -P, --port <PORT>                TiDB Cloud Lake Server port, Default: 8000, ignored when --dsn is set
@@ -236,7 +235,7 @@ We can use `!set CMD_NAME VAL` to update the `Settings` above in runtime, exampl
 Format:
 
 ```
-lake[+flight]://user:[password]@host[:port]/[database][?sslmode=disable][&arg1=value1]
+lake://user:[password]@host[:port]/[database][?sslmode=disable][&arg1=value1]
 ```
 
 Examples:
@@ -245,11 +244,7 @@ Examples:
 
 - `lake://user1:password1@tnxxxx.gw.aws-us-east-2.default.tidbcloud.com:443/benchmark?warehouse=default&enable_dphyp=1`
 
-- `lake+flight://root:@localhost:8900/database1?connect_timeout=10`
-
-### Available Args
-
-#### Common
+### Available REST Args
 
 | Arg               | Description                          |
 | ----------------- | ------------------------------------ |
@@ -259,7 +254,7 @@ Examples:
 | `tls_ca_file`     | Custom root CA certificate path.     |
 | `connect_timeout` | Connect timeout in seconds           |
 
-#### RestAPI Client
+#### Query and data loading
 
 | Arg                         | Description                                                                                                                                                      | Default   |
 |-----------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------|
@@ -268,17 +263,6 @@ Examples:
 | `wait_time_secs`            | Request wait time for page.                                                                                                                                      | `1`       |
 | `page_request_timeout_secs` | Timeout for a single page request.                                                                                                                               | `30`      |
 | `presign`                   | Whether to enable presign for data loading, available arguments are `auto`/`detect`/`on`/`off`. Default to `auto` which only enable presign for `TiDB Cloud` | `auto`    |
-
-#### FlightSQL Client
-
-| Arg                         | Description                                                               |
-|-----------------------------| ------------------------------------------------------------------------- |
-| `query_timeout`             | Query timeout seconds                                                     |
-| `tcp_nodelay`               | Default to `true`                                                         |
-| `tcp_keepalive`             | Tcp keepalive seconds, default to `3600`, set to `0` to disable keepalive |
-| `http2_keep_alive_interval` | Keep alive interval in seconds, default to `300`                          |
-| `keep_alive_timeout`        | Keep alive timeout in seconds, default to `20`                            |
-| `keep_alive_while_idle`     | Default to `true`                                                         |
 
 #### Query Settings
 

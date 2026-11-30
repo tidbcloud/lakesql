@@ -20,20 +20,13 @@ use tokio_stream::StreamExt;
 
 use crate::common::DEFAULT_DSN;
 
-async fn prepare_client(presigned: bool) -> Option<Client> {
+fn prepare_client(presigned: bool) -> Client {
     let dsn = option_env!("TEST_LAKE_DSN").unwrap_or(DEFAULT_DSN);
-    let client = if presigned {
+    if presigned {
         Client::new(format!("{dsn}&presign=on&presign_allow_private=true"))
     } else {
         Client::new(format!("{dsn}&presign=off"))
-    };
-    let conn = client.get_conn().await.unwrap();
-    let info = conn.info().await;
-    if info.handler == "FlightSQL" {
-        // NOTE: FlightSQL does not support stream load
-        return None;
     }
-    Some(client)
 }
 
 async fn prepare_table(client: &Client, prefix: &str, load_method: LoadMethod) -> String {
@@ -122,44 +115,40 @@ async fn check_result(table: &str, client: &Client) {
 
 #[tokio::test]
 async fn load_csv_with_presign() {
-    if let Some(client) = prepare_client(true).await {
-        for m in [LoadMethod::Streaming, LoadMethod::Stage] {
-            let table = prepare_table(&client, "load_csv_with_presign", m).await;
-            prepare_data_with_file(&table, &client, m).await;
-            check_result(&table, &client).await;
-        }
+    let client = prepare_client(true);
+    for m in [LoadMethod::Streaming, LoadMethod::Stage] {
+        let table = prepare_table(&client, "load_csv_with_presign", m).await;
+        prepare_data_with_file(&table, &client, m).await;
+        check_result(&table, &client).await;
     }
 }
 
 #[tokio::test]
 async fn load_csv_without_presign() {
-    if let Some(client) = prepare_client(false).await {
-        for m in [LoadMethod::Streaming, LoadMethod::Stage] {
-            let table = prepare_table(&client, "load_csv_without_presign", m).await;
-            prepare_data_with_file(&table, &client, m).await;
-            check_result(&table, &client).await;
-        }
+    let client = prepare_client(false);
+    for m in [LoadMethod::Streaming, LoadMethod::Stage] {
+        let table = prepare_table(&client, "load_csv_without_presign", m).await;
+        prepare_data_with_file(&table, &client, m).await;
+        check_result(&table, &client).await;
     }
 }
 
 #[tokio::test]
 async fn stream_load_with_presign() {
-    if let Some(client) = prepare_client(true).await {
-        for m in [LoadMethod::Streaming, LoadMethod::Stage] {
-            let table = prepare_table(&client, "stream_load_with_presign", m).await;
-            prepare_data(&table, &client, m).await;
-            check_result(&table, &client).await;
-        }
+    let client = prepare_client(true);
+    for m in [LoadMethod::Streaming, LoadMethod::Stage] {
+        let table = prepare_table(&client, "stream_load_with_presign", m).await;
+        prepare_data(&table, &client, m).await;
+        check_result(&table, &client).await;
     }
 }
 
 #[tokio::test]
 async fn stream_load_without_presign() {
-    if let Some(client) = prepare_client(false).await {
-        for m in [LoadMethod::Streaming, LoadMethod::Stage] {
-            let table = prepare_table(&client, "stream_load_without_presign", m).await;
-            prepare_data(&table, &client, m).await;
-            check_result(&table, &client).await;
-        }
+    let client = prepare_client(false);
+    for m in [LoadMethod::Streaming, LoadMethod::Stage] {
+        let table = prepare_table(&client, "stream_load_without_presign", m).await;
+        prepare_data(&table, &client, m).await;
+        check_result(&table, &client).await;
     }
 }

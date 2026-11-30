@@ -20,8 +20,6 @@ use std::sync::OnceLock;
 use url::Url;
 
 use crate::conn::IConnection;
-#[cfg(feature = "flight-sql")]
-use crate::flight_sql::FlightSQLConnection;
 use crate::params::parse_statement;
 use crate::placeholder::PlaceholderVisitor;
 use crate::ConnectionInfo;
@@ -105,13 +103,6 @@ impl Client {
             "databend" | "databend+http" | "databend+https" | "lake" | "lake+http"
             | "lake+https" => {
                 let conn = RestAPIConnection::try_create(&self.dsn, self.name.clone()).await?;
-                Ok(Connection {
-                    inner: Box::new(conn),
-                })
-            }
-            #[cfg(feature = "flight-sql")]
-            "databend+flight" | "databend+grpc" | "lake+flight" | "lake+grpc" => {
-                let conn = FlightSQLConnection::try_create(&self.dsn, self.name.clone()).await?;
                 Ok(Connection {
                     inner: Box::new(conn),
                 })
@@ -645,6 +636,21 @@ pub trait RowORM: TryFrom<Row> + Clone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejects_removed_transport_schemes() {
+        for scheme in [
+            "lake+flight",
+            "lake+grpc",
+            "databend+flight",
+            "databend+grpc",
+        ] {
+            let client = Client::new(format!("{scheme}://localhost"));
+            assert!(
+                matches!(client.get_conn().await, Err(Error::Parsing(message)) if message == format!("Unsupported scheme: {scheme}"))
+            );
+        }
+    }
 
     #[test]
     fn test_statement_is_dml() {

@@ -33,11 +33,4 @@ chrono-tz = { version = "0.10.4" }
 arrow = { version = "56" }
 arrow-array = { version = "56" }
 arrow-schema = { version = "56" }
-arrow-flight = { version = "56", features = ["flight-sql-experimental"] }
 arrow-ipc = { version = "56", features = ["lz4", "zstd"]}
-tonic = { version = "0.13", default-features = false, features = [
-    "transport",
-    "codegen",
-    "tls-webpki-roots",
-    "prost",
-] }

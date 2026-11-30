@@ -59,9 +59,6 @@ struct Args {
     #[clap(long, help = "Print help information")]
     help: bool,
 
-    #[clap(long, help = "Using flight sql protocol, ignored when --dsn is set")]
-    flight: bool,
-
     #[clap(long, help = "Enable TLS, ignored when --dsn is set")]
     tls: Option<bool>,
 
@@ -231,9 +228,6 @@ async fn run(args: Args) -> Result<()> {
                 }
             }
 
-            if args.flight {
-                eprintln!("warning: --flight is ignored when --dsn is set");
-            }
             ConnectionArgs::from_dsn(dsn.inner())?
         }
         None => {
@@ -261,7 +255,6 @@ async fn run(args: Args) -> Result<()> {
                 user,
                 password,
                 database: config.connection.database.clone(),
-                flight: args.flight,
                 args: config.connection.args.clone(),
             }
         }
