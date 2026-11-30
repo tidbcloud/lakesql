@@ -28,7 +28,6 @@ use crate::Params;
 use databend_common_ast::ast::Statement;
 use lake_client::PresignedResponse;
 use lake_driver_core::error::{Error, Result};
-use lake_driver_core::raw_rows::{RawRow, RawRowIterator};
 use lake_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
 use lake_driver_core::value::Value;
 use tokio_stream::StreamExt;
@@ -179,16 +178,6 @@ impl Connection {
 
     pub async fn query_all(&self, sql: &str) -> Result<Vec<Row>> {
         QueryBuilder::new(self, sql).all().await
-    }
-
-    // raw data response query, only for test
-    pub async fn query_raw_iter(&self, sql: &str) -> Result<RawRowIterator> {
-        self.inner.query_raw_iter(sql).await
-    }
-
-    // raw data response query, only for test
-    pub async fn query_raw_all(&self, sql: &str) -> Result<Vec<RawRow>> {
-        self.inner.query_raw_all(sql).await
     }
 
     /// Get presigned url for a given operation and stage location.
