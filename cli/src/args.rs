@@ -60,7 +60,9 @@ impl ConnectionArgs {
 
     pub fn from_dsn(dsn: &str) -> Result<Self> {
         let u = url::Url::parse(dsn)?;
-        // get_dsn rebuilds the URL as lake://, so reject unsupported schemes first.
+        // Unlike the driver, the CLI also accepts bare http:// and https:// for
+        // backward compatibility. get_dsn rewrites them to lake://, so validate
+        // the original scheme here before that rewrite.
         if !matches!(
             u.scheme(),
             "lake"
@@ -124,6 +126,23 @@ mod test {
             },
         };
         assert_eq!(args, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn normalizes_bare_http_schemes_for_the_driver() -> Result<()> {
+        for (dsn, expected) in [
+            (
+                "http://localhost:8000/default?sslmode=disable",
+                "lake://localhost:8000/default?sslmode=disable",
+            ),
+            (
+                "https://example.com/default?sslmode=enable",
+                "lake://example.com/default?sslmode=enable",
+            ),
+        ] {
+            assert_eq!(ConnectionArgs::from_dsn(dsn)?.get_dsn()?, expected);
+        }
         Ok(())
     }
 
