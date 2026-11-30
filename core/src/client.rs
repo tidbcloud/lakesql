@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::auth::{AccessTokenAuth, AccessTokenFileAuth, Auth, BasicAuth, KeyPairAuth};
+use crate::auth::{AccessTokenAuth, AccessTokenFileAuth, Auth, BasicAuth};
 use crate::capability::Capability;
 use crate::client_mgr::{GLOBAL_CLIENT_MANAGER, GLOBAL_RUNTIME};
 use crate::error_code::ResponseWithErrorCode;
@@ -341,11 +341,10 @@ impl APIClient {
             client.host = host.to_string();
         }
 
-        let username = u.username().to_string();
-        if !username.is_empty() {
+        if !u.username().is_empty() {
             let password = u.password().unwrap_or_default();
             let password = percent_decode_str(password).decode_utf8()?;
-            client.auth = Arc::new(BasicAuth::new(&username, password));
+            client.auth = Arc::new(BasicAuth::new(u.username(), password));
         }
 
         let mut session_state = SessionState::default();
@@ -354,9 +353,6 @@ impl APIClient {
         if !database.is_empty() {
             session_state.set_database(database);
         }
-
-        let mut private_key_file: Option<String> = None;
-        let mut private_key_passphrase_file: Option<String> = None;
 
         let mut scheme = "https";
         for (k, v) in u.query_pairs() {
@@ -425,11 +421,10 @@ impl APIClient {
                 "access_token_file" => {
                     client.auth = Arc::new(AccessTokenFileAuth::new(v));
                 }
-                "private_key_file" => {
-                    private_key_file = Some(v.to_string());
-                }
-                "private_key_passphrase_file" => {
-                    private_key_passphrase_file = Some(v.to_string());
+                "private_key_file" | "private_key_passphrase_file" => {
+                    return Err(Error::BadArgument(format!(
+                        "DSN option {k} has been removed; use password or access token authentication instead"
+                    )));
                 }
                 "login" => {
                     client.disable_login = match v.as_ref() {
@@ -478,19 +473,6 @@ impl APIClient {
                     session_state.set(k, v);
                 }
             }
-        }
-        // If private_key_file is specified, use KeyPairAuth.
-        if let Some(key_file) = private_key_file {
-            if username.is_empty() {
-                return Err(Error::BadArgument(
-                    "username is required for key-pair authentication".to_string(),
-                ));
-            }
-            client.auth = Arc::new(KeyPairAuth::new(
-                &username,
-                &key_file,
-                private_key_passphrase_file.as_deref(),
-            )?);
         }
         client.port = match u.port() {
             Some(p) => p,
@@ -687,8 +669,8 @@ impl APIClient {
         params: Option<serde_json::Value>,
     ) -> Result<Pages> {
         info!("start query");
-        let (resp, batches) = self.start_query_inner(sql, None, false, params).await?;
-        Pages::new(self.clone(), resp, batches, need_progress)
+        self.start_query_inner(sql, None, false, need_progress, params)
+            .await
     }
 
     pub fn finalize_query(self: &Arc<Self>, query_id: &str) {
@@ -708,12 +690,13 @@ impl APIClient {
     }
 
     async fn start_query_inner(
-        &self,
+        self: &Arc<Self>,
         sql: &str,
         stage_attachment_config: Option<StageAttachmentConfig<'_>>,
         force_json_body: bool,
+        need_progress: bool,
         params: Option<serde_json::Value>,
-    ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
+    ) -> Result<Pages> {
         if !self.in_active_transaction() {
             self.route_hint.next();
         }
@@ -735,7 +718,8 @@ impl APIClient {
         let query_id = self.gen_query_id();
         let mut submission = QuerySubmission::new(self, query_id.clone());
         let mut headers = self.make_headers(Some(&query_id))?;
-        if self.query_result_format == "arrow" && !force_json_body {
+        let accept_arrow = self.accepts_arrow() && !force_json_body;
+        if accept_arrow {
             debug!("accept arrow data");
             headers.insert(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_ARROW_OR_JSON));
             req = req.with_arrow();
@@ -762,7 +746,8 @@ impl APIClient {
             )
             .await?;
         // Without a decoded response, keep ownership under the submitted ID.
-        self.handle_page(response, Some(&query_id)).await
+        let (resp, batches) = self.handle_page(response, Some(&query_id)).await?;
+        Pages::new_with_format(self.clone(), resp, batches, need_progress, accept_arrow)
     }
 
     fn is_arrow_data(headers: &HeaderMap) -> bool {
@@ -861,19 +846,29 @@ impl APIClient {
         Ok((resp, batches))
     }
 
+    pub(crate) fn accepts_arrow(&self) -> bool {
+        self.query_result_format == "arrow"
+    }
+
     pub async fn query_page(
         &self,
         query_id: &str,
         next_uri: &str,
         node_id: &Option<String>,
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
+        self.query_page_with_format(query_id, next_uri, node_id, self.accepts_arrow())
+            .await
+    }
+
+    pub(crate) async fn query_page_with_format(
+        &self,
+        query_id: &str,
+        next_uri: &str,
+        node_id: &Option<String>,
+        accept_arrow: bool,
+    ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
         let response = self
-            .send_page_request(
-                query_id,
-                next_uri,
-                node_id,
-                self.query_result_format == "arrow",
-            )
+            .send_page_request(query_id, next_uri, node_id, accept_arrow)
             .await?;
         self.handle_page(response, None).await
     }
@@ -968,10 +963,9 @@ impl APIClient {
         force_json_body: bool,
         params: Option<serde_json::Value>,
     ) -> Result<Page> {
-        let (resp, batches) = self
-            .start_query_inner(sql, None, force_json_body, params)
+        let mut pages = self
+            .start_query_inner(sql, None, force_json_body, false, params)
             .await?;
-        let mut pages = Pages::new(self.clone(), resp, batches, false)?;
         let mut all = Page::default();
         while let Some(page) = pages.next().await {
             all.update(page?);
@@ -1013,10 +1007,9 @@ impl APIClient {
             file_format_options: Some(file_format_options),
             copy_options: Some(copy_options),
         });
-        let (resp, batches) = self
-            .start_query_inner(sql, stage_attachment, true, None)
+        let mut pages = self
+            .start_query_inner(sql, stage_attachment, true, false, None)
             .await?;
-        let mut pages = Pages::new(self.clone(), resp, batches, false)?;
         let mut all = Page::default();
         while let Some(page) = pages.next().await {
             all.update(page?);
@@ -1180,8 +1173,7 @@ impl APIClient {
         let endpoint = self.endpoint.join("/v1/session/login")?;
         let headers = self.make_headers(None)?;
         let body = LoginRequest::from(&*self.session_state.lock());
-        // Password and key-pair logins issue tokens by default. Explicitly
-        // opt out so the server does not create tokens the client will not use.
+        // Opt out so the server does not issue session tokens the client will not use.
         let builder = self
             .cli
             .post(endpoint)
@@ -1614,8 +1606,6 @@ impl RouteHintGenerator {
 #[cfg(test)]
 mod test {
     use super::*;
-    use std::io::Write;
-    use tempfile::NamedTempFile;
 
     #[tokio::test]
     async fn parse_dsn() -> Result<()> {
@@ -1675,6 +1665,16 @@ mod test {
             ("max_rows_in_buffer", "5000000", "use server defaults"),
             ("max_rows_per_page", "10000", "use server defaults"),
             ("body_format", "arrow", "use query_result_format instead"),
+            (
+                "private_key_file",
+                "key.pem",
+                "use password or access token authentication instead",
+            ),
+            (
+                "private_key_passphrase_file",
+                "passphrase.txt",
+                "use password or access token authentication instead",
+            ),
         ] {
             let dsn = format!("lake://localhost/?{option}={value}");
             let result = APIClient::from_dsn(&dsn).await;
@@ -1683,92 +1683,6 @@ mod test {
                 "expected a DSN error with migration guidance for {option}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn parse_dsn_with_private_key_uses_keypair_auth() -> Result<()> {
-        let output = std::process::Command::new("openssl")
-            .args([
-                "genpkey",
-                "-algorithm",
-                "RSA",
-                "-pkeyopt",
-                "rsa_keygen_bits:2048",
-            ])
-            .output();
-        let output = match output {
-            Ok(o) if o.status.success() => o,
-            _ => return Ok(()),
-        };
-
-        let mut key_file = NamedTempFile::new()?;
-        key_file.write_all(&output.stdout)?;
-
-        let dsn = format!(
-            "lake://username:password@app.tidbcloud.com/test?private_key_file={}&sslmode=disable",
-            url::form_urlencoded::byte_serialize(key_file.path().to_string_lossy().as_bytes())
-                .collect::<String>()
-        );
-        let client = APIClient::from_dsn(&dsn).await?;
-        assert_eq!(client.auth.username(), "username");
-        assert!(client.auth.can_reload());
-
-        let request = client
-            .auth
-            .wrap(client.cli.get(client.endpoint.join("v1/query")?))?
-            .build()?;
-        assert_eq!(
-            request
-                .headers()
-                .get("X-DATABEND-AUTH-METHOD")
-                .and_then(|value| value.to_str().ok()),
-            Some("keypair")
-        );
-        let authorization = request
-            .headers()
-            .get(reqwest::header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        assert!(authorization.starts_with("Bearer "));
-        assert_eq!(authorization["Bearer ".len()..].split('.').count(), 3);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn parse_dsn_with_private_key_requires_user() -> Result<()> {
-        let output = std::process::Command::new("openssl")
-            .args([
-                "genpkey",
-                "-algorithm",
-                "RSA",
-                "-pkeyopt",
-                "rsa_keygen_bits:2048",
-            ])
-            .output();
-        let output = match output {
-            Ok(o) if o.status.success() => o,
-            _ => return Ok(()),
-        };
-
-        let mut key_file = NamedTempFile::new()?;
-        key_file.write_all(&output.stdout)?;
-
-        let dsn = format!(
-            "lake://app.tidbcloud.com/test?private_key_file={}&sslmode=disable",
-            url::form_urlencoded::byte_serialize(key_file.path().to_string_lossy().as_bytes())
-                .collect::<String>()
-        );
-        let err = APIClient::from_dsn(&dsn)
-            .await
-            .err()
-            .expect("key-pair authentication should require an explicit username");
-        assert!(
-            err.to_string()
-                .contains("username is required for key-pair authentication"),
-            "unexpected error: {err}"
-        );
-
-        Ok(())
     }
 
     #[tokio::test]

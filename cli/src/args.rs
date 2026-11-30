@@ -25,7 +25,6 @@ pub struct ConnectionArgs {
     pub user: String,
     pub password: SensitiveString,
     pub database: Option<String>,
-    pub flight: bool,
     pub args: BTreeMap<String, String>,
 }
 
@@ -40,12 +39,6 @@ impl ConnectionArgs {
     }
 
     pub fn get_dsn(self) -> Result<String> {
-        if self.flight && self.args.contains_key("private_key_file") {
-            return Err(anyhow!(
-                "key-pair authentication is not supported with FlightSQL"
-            ));
-        }
-
         let mut dsn = url::Url::parse("lake://")?;
         dsn.set_host(Some(&self.host))?;
         _ = dsn.set_port(self.port);
@@ -54,9 +47,6 @@ impl ConnectionArgs {
         _ = dsn.set_password(Some(&password));
         if let Some(database) = self.database {
             dsn.set_path(&database);
-        }
-        if self.flight {
-            _ = dsn.set_scheme("lake+flight");
         }
         let mut query = url::form_urlencoded::Serializer::new(String::new());
         if !self.args.is_empty() {
@@ -70,13 +60,28 @@ impl ConnectionArgs {
 
     pub fn from_dsn(dsn: &str) -> Result<Self> {
         let u = url::Url::parse(dsn)?;
+        // Unlike the driver, the CLI also accepts bare http:// and https:// for
+        // backward compatibility. get_dsn rewrites them to lake://, so validate
+        // the original scheme here before that rewrite.
+        if !matches!(
+            u.scheme(),
+            "lake"
+                | "lake+http"
+                | "lake+https"
+                | "databend"
+                | "databend+http"
+                | "databend+https"
+                | "http"
+                | "https"
+        ) {
+            return Err(anyhow!("Unsupported scheme: {}", u.scheme()));
+        }
         let mut args = BTreeMap::new();
         if let Some(query) = u.query() {
             for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
                 args.insert(k.to_string(), v.to_string());
             }
         }
-        let flight = u.scheme().ends_with("+flight");
         let host = u.host_str().ok_or(anyhow!("missing host"))?.to_string();
         let port = u.port();
         let user = u.username().to_string();
@@ -90,7 +95,6 @@ impl ConnectionArgs {
             user,
             password,
             database,
-            flight,
             args,
         })
     }
@@ -112,7 +116,6 @@ mod test {
             user: "username".to_string(),
             password: SensitiveString::from(password_str),
             database: Some("test".to_string()),
-            flight: false,
             args: {
                 let mut args = BTreeMap::new();
                 args.insert("wait_time_secs".to_string(), "10".to_string());
@@ -127,29 +130,33 @@ mod test {
     }
 
     #[test]
-    fn reject_keypair_flight_dsn() {
-        let args = ConnectionArgs {
-            host: "app.databend.com".to_string(),
-            port: Some(443),
-            user: "username".to_string(),
-            password: SensitiveString::from(""),
-            database: None,
-            flight: true,
-            args: {
-                let mut args = BTreeMap::new();
-                args.insert("private_key_file".to_string(), "key.pem".to_string());
-                args
-            },
-        };
+    fn normalizes_bare_http_schemes_for_the_driver() -> Result<()> {
+        for (dsn, expected) in [
+            (
+                "http://localhost:8000/default?sslmode=disable",
+                "lake://localhost:8000/default?sslmode=disable",
+            ),
+            (
+                "https://example.com/default?sslmode=enable",
+                "lake://example.com/default?sslmode=enable",
+            ),
+        ] {
+            assert_eq!(ConnectionArgs::from_dsn(dsn)?.get_dsn()?, expected);
+        }
+        Ok(())
+    }
 
-        let err = args
-            .get_dsn()
-            .expect_err("key-pair auth with FlightSQL should be rejected");
-        assert!(
-            err.to_string()
-                .contains("key-pair authentication is not supported with FlightSQL"),
-            "unexpected error: {err}"
-        );
+    #[test]
+    fn rejects_removed_transport_schemes() {
+        for scheme in [
+            "lake+flight",
+            "lake+grpc",
+            "databend+flight",
+            "databend+grpc",
+        ] {
+            let err = ConnectionArgs::from_dsn(&format!("{scheme}://localhost")).unwrap_err();
+            assert_eq!(err.to_string(), format!("Unsupported scheme: {scheme}"));
+        }
     }
 
     #[test]
@@ -161,7 +168,6 @@ mod test {
             user: "username".to_string(),
             password: SensitiveString::from(password_str),
             database: Some("test".to_string()),
-            flight: false,
             args: {
                 let mut args = BTreeMap::new();
                 args.insert("wait_time_secs".to_string(), "10".to_string());

@@ -59,9 +59,6 @@ struct Args {
     #[clap(long, help = "Print help information")]
     help: bool,
 
-    #[clap(long, help = "Using flight sql protocol, ignored when --dsn is set")]
-    flight: bool,
-
     #[clap(long, help = "Enable TLS, ignored when --dsn is set")]
     tls: Option<bool>,
 
@@ -90,15 +87,6 @@ struct Args {
         help = "Password, overrides password in DSN"
     )]
     password: Option<SensitiveString>,
-
-    #[clap(
-        long,
-        help = "Private key file for key-pair authentication, overrides password in DSN"
-    )]
-    private_key_file: Option<String>,
-
-    #[clap(long, help = "Passphrase file for encrypted PKCS#8 private key")]
-    private_key_passphrase_file: Option<String>,
 
     #[clap(short = 'r', long, help = "Downgrade role name, overrides role in DSN")]
     role: Option<String>,
@@ -231,9 +219,6 @@ async fn run(args: Args) -> Result<()> {
                 }
             }
 
-            if args.flight {
-                eprintln!("warning: --flight is ignored when --dsn is set");
-            }
             ConnectionArgs::from_dsn(dsn.inner())?
         }
         None => {
@@ -261,7 +246,6 @@ async fn run(args: Args) -> Result<()> {
                 user,
                 password,
                 database: config.connection.database.clone(),
-                flight: args.flight,
                 args: config.connection.args.clone(),
             }
         }
@@ -294,22 +278,6 @@ async fn run(args: Args) -> Result<()> {
         // override role if specified in command line
         if let Some(role) = args.role {
             conn_args.args.insert("role".to_string(), role);
-        }
-
-        // override private key file if specified in command line
-        if let Some(private_key_file) = args.private_key_file {
-            conn_args
-                .args
-                .insert("private_key_file".to_string(), private_key_file);
-            if args.private_key_passphrase_file.is_none() {
-                conn_args.args.remove("private_key_passphrase_file");
-            }
-        }
-        if let Some(private_key_passphrase_file) = args.private_key_passphrase_file {
-            conn_args.args.insert(
-                "private_key_passphrase_file".to_string(),
-                private_key_passphrase_file,
-            );
         }
     }
 

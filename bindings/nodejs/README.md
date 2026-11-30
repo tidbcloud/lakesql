@@ -74,7 +74,7 @@ fails. If the driver knows the request was never sent, it restores the previous
 ID unless another query has already updated it.
 
 The value is shared by all queries on the connection. A concurrent query can
-change it. It is `null` before the first query and always `null` for FlightSQL.
+change it. It is `null` before the first query.
 
 Use `await conn.killQuery(queryId)` to cancel a running REST query. If this
 connection is tracking the query, the driver uses its original HTTP query

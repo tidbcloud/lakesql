@@ -432,8 +432,8 @@ mod tests {
             ["lakesql", "--dsn", "lake://u:*****@h"]
         );
         assert_eq!(
-            masked(&["lakesql", "--dsn", "lake+flight://u@h?access%5Ftoken=t"]),
-            ["lakesql", "--dsn", "lake+flight://u@h?access%5Ftoken=*"]
+            masked(&["lakesql", "--dsn", "lake+https://u@h?access%5Ftoken=t"]),
+            ["lakesql", "--dsn", "lake+https://u@h?access%5Ftoken=*"]
         );
         let argv = ["lakesql", "--dsn", "lake://u@h:8000/db?role=r"];
         assert_eq!(masked(&argv), argv);

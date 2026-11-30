@@ -22,66 +22,30 @@ LAKE_HOST=${LAKE_HOST:-localhost}
 LAKE_PORT=${LAKE_PORT:-8000}
 QUERY_RESULT_FORMAT=${QUERY_RESULT_FORMAT:-json}
 
-TEST_HANDLER=$1
-FILTER=$2
+FILTER=${1:-}
 
 cargo build --bin lakesql
 
-case $TEST_HANDLER in
-"flight")
-	echo "==> Testing Flight SQL handler"
-	export LAKESQL_DSN="lake+flight://${LAKE_USER}:${LAKE_PASSWORD}@${LAKE_HOST}:8900/?sslmode=disable&presign_allow_private=true"
-	;;
-"http")
-	echo "==> Testing REST API handler"
-	export LAKESQL_DSN="lake://${LAKE_USER}:${LAKE_PASSWORD}@${LAKE_HOST}:${LAKE_PORT}/?sslmode=disable&presign=on&presign_allow_private=true&query_result_format=${QUERY_RESULT_FORMAT}"
-	;;
-*)
-	echo "Usage: $0 [flight|http]"
-	exit 1
-	;;
-esac
-
-echo $LAKESQL_DSN
-
+export LAKESQL_DSN="lake://${LAKE_USER}:${LAKE_PASSWORD}@${LAKE_HOST}:${LAKE_PORT}/?sslmode=disable&presign=on&presign_allow_private=true&query_result_format=${QUERY_RESULT_FORMAT}"
 export LAKESQL="${CARGO_TARGET_DIR}/debug/lakesql"
 
-for tf in cli/tests/*.{sql,sh}; do
-	if [[ -n "$FILTER" && ! $tf =~ $FILTER ]]; then
-		continue
-	fi
-
+echo "==> Testing REST API handler (${QUERY_RESULT_FORMAT})"
+for tf in cli/tests/*.{sql,sh} cli/tests/http/*.{sql,sh}; do
 	[[ -e "$tf" ]] || continue
-	echo "    Running test -- ${tf}"
-	if [[ $tf == *.sh ]]; then
-		suite=$(basename "${tf}" | sed -e 's#.sh##')
-		bash "${tf}" >"cli/tests/${suite}.output" 2>&1 || true
-	elif [[ $tf == *.sql ]]; then
-		suite=$(basename "${tf}" | sed -e 's#.sql##')
-		"${LAKESQL}" --output tsv <"${tf}" >"cli/tests/${suite}.output" 2>&1 || true
-	fi
-	diff "cli/tests/${suite}.output" "cli/tests/${suite}.result"
-done
-rm -f cli/tests/*.output
-
-for tf in cli/tests/"$TEST_HANDLER"/*.{sql,sh}; do
-	[[ -e "$tf" ]] || continue
-
 	if [[ -n "$FILTER" && ! $tf =~ $FILTER ]]; then
 		continue
 	fi
 
 	echo "    Running test -- ${tf}"
+	suite="${tf%.*}"
 	if [[ $tf == *.sh ]]; then
-		suite=$(basename "${tf}" | sed -e 's#.sh##')
-		bash "${tf}" >"cli/tests/${TEST_HANDLER}/${suite}.output" 2>&1 || true
-	elif [[ $tf == *.sql ]]; then
-		suite=$(basename "${tf}" | sed -e 's#.sql##')
-		"${LAKESQL}" --output tsv <"${tf}" >"cli/tests/${TEST_HANDLER}/${suite}.output" 2>&1 || true
+		bash "${tf}" >"${suite}.output" 2>&1 || true
+	else
+		"${LAKESQL}" --output tsv <"${tf}" >"${suite}.output" 2>&1 || true
 	fi
-	diff "cli/tests/${TEST_HANDLER}/${suite}.output" "cli/tests/${TEST_HANDLER}/${suite}.result"
+	diff "${suite}.output" "${suite}.result"
+	rm -f "${suite}.output"
 done
-rm -f cli/tests/"$TEST_HANDLER"/*.output
 
-echo "--> Tests $1 passed"
+echo "--> REST API tests passed"
 echo

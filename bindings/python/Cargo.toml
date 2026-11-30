@@ -15,7 +15,7 @@ doc = false
 [dependencies]
 chrono = { workspace = true }
 lake-client = { workspace = true }
-lake-driver = { workspace = true, features = ["rustls", "flight-sql"] }
+lake-driver = { workspace = true, features = ["rustls"] }
 lake-driver-core = { workspace = true }
 tokio-stream = { workspace = true }
 
