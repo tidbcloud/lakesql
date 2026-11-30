@@ -244,6 +244,11 @@ Examples:
 
 - `lake://user1:password1@tnxxxx.gw.aws-us-east-2.default.tidbcloud.com:443/benchmark?warehouse=default&enable_dphyp=1`
 
+Key-pair authentication has been removed, including the CLI flags
+`--private-key-file` and `--private-key-passphrase-file` and the corresponding
+DSN options `private_key_file` and `private_key_passphrase_file`. Use password
+or access token authentication instead.
+
 ### Available REST Args
 
 | Arg               | Description                          |
@@ -307,8 +312,6 @@ Credential-related SQL (including password, token, secret and connection
 statements) is omitted from interactive history. This is conservative filtering;
 arbitrary application data in a query cannot automatically be identified as a secret.
 
-The RSA keypair under `cli/tests/fixtures` is a public test fixture for the
-short-lived `lakesql_keypair_ci` test user. Never reuse it for a real identity.
 `SensitiveString` redacts Display/Debug; serialization intentionally retains the
 value for compatibility and must not be used as a redacted diagnostic format.
 
