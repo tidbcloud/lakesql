@@ -493,6 +493,32 @@ async fn terminal_response_unregisters_before_none_or_drop() {
     }
 }
 
+#[test]
+fn short_ttl_heartbeat_is_due_by_the_first_check_after_half_ttl() {
+    let last_access = Instant::now();
+    let state = QueryState {
+        node_id: "node-1".into(),
+        last_access_time: Arc::new(Mutex::new(last_access)),
+        timeout_secs: 3,
+    };
+
+    assert!(!state.need_heartbeat(last_access + Duration::from_millis(1_499)));
+    assert!(state.need_heartbeat(last_access + Duration::from_millis(1_500)));
+
+    // With one-second checks, vary the first check's phase relative to the
+    // last access. Even the latest phase should leave 500 ms before expiry.
+    for phase_ms in 0..1_000 {
+        let first_due_ms = (phase_ms..3_000)
+            .step_by(1_000)
+            .find(|&ms| state.need_heartbeat(last_access + Duration::from_millis(ms)))
+            .expect("at least one check should be due before expiry");
+        assert!(
+            (1_500..2_500).contains(&first_due_ms),
+            "phase {phase_ms} ms: first heartbeat due at {first_due_ms} ms"
+        );
+    }
+}
+
 #[tokio::test]
 async fn active_queries_still_receive_heartbeats() {
     let server = MockServer::new(|request| {
