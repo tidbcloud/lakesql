@@ -543,21 +543,27 @@ Then("Query should not timeout", { timeout: 30000 }, async function () {
 
   const sql = "select * from numbers(1000000000)";
   const rows = await conn.queryIter(sql);
+  const queryId = conn.lastQueryId();
 
-  for (let i = 0; i < rowsBeforeSleep; i++) {
-    const row = await rows.next();
-    assert.notEqual(row, null, "Row should not be null before sleep");
+  async function readRows(count, offset, phase) {
+    for (let i = 0; i < count; i++) {
+      const row = await rows.next();
+      const position = `Heartbeat query ${queryId}: row ${offset + i + 1} (${phase})`;
+      // The native iterator returns query errors as values, not as rejected promises.
+      if (row instanceof Error) {
+        throw new Error(`${position}: ${row.message}`, { cause: row });
+      }
+      assert.ok(row, `${position}: unexpected end of results`);
+    }
   }
 
-  console.log("before sleep");
-  await sleep(10000);
-  console.log("after sleep");
-
-  for (let i = 0; i < rowsBeforeSleep * 10; i++) {
-    const row = await rows.next();
-    assert.notEqual(row, null, `Row should not be null after sleep ${i.toString()} ${row}`);
+  try {
+    await readRows(rowsBeforeSleep, 0, "before sleep");
+    await sleep(10000);
+    await readRows(rowsBeforeSleep * 10, rowsBeforeSleep, "after sleep");
+  } finally {
+    rows.close();
   }
-  //await conn.close();
 });
 
 Then("Drop result set should close it", { timeout: 60000 }, async function () {

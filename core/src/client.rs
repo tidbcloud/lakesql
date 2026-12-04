@@ -96,7 +96,8 @@ pub(crate) struct QueryState {
 impl QueryState {
     pub fn need_heartbeat(&self, now: Instant) -> bool {
         let t = *self.last_access_time.lock();
-        now.duration_since(t).as_secs() > self.timeout_secs / 2
+        // Keep subsecond precision so short TTLs leave room for the next scan and the request.
+        now.duration_since(t) >= Duration::from_secs(self.timeout_secs) / 2
     }
 }
 
