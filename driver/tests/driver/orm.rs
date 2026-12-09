@@ -13,10 +13,7 @@
 // limitations under the License.
 
 use chrono::{NaiveDate, NaiveDateTime};
-use lake_driver::serde_bend;
-
-use lake_driver::{Client, Connection};
-use std::assert_eq;
+use lake_driver::{serde_bend, Client, Connection, Error, Field, Row, Schema, Value};
 
 use crate::common::DEFAULT_DSN;
 
@@ -26,13 +23,14 @@ async fn prepare() -> Connection {
     client.get_conn().await.unwrap()
 }
 
-#[derive(serde_bend, Clone, Debug, PartialEq, Default)]
+#[derive(serde_bend, Debug, PartialEq, Default)]
 struct UserRow {
     id: i32,
     #[serde_bend(rename = "user_name")]
     username: String,
     email: String,
     dt: NaiveDate,
+    note: Option<String>,
 
     #[serde_bend(skip_serializing)]
     created_at: NaiveDateTime,
@@ -54,6 +52,7 @@ async fn test_orm() -> lake_driver::Result<()> {
                 user_name STRING NOT NULL, 
                 email STRING NOT NULL, 
                 dt Date NOT NULL,
+                note STRING NULL,
                 created_at timestamp default now(),
                 value String default 'abc'
             )",
@@ -67,6 +66,7 @@ async fn test_orm() -> lake_driver::Result<()> {
             username: "alice".to_string(),
             email: "alice@example.com".to_string(),
             dt: NaiveDate::from_ymd_opt(2011, 3, 6).unwrap(),
+            note: Some("sent an invite".to_string()),
             ..Default::default()
         },
         UserRow {
@@ -120,25 +120,35 @@ async fn test_orm() -> lake_driver::Result<()> {
     );
 
     for (expected, actual) in test_users.iter().zip(retrieved_users.iter()) {
-        let mut expected_for_comparison = expected.clone();
-        expected_for_comparison.created_at = actual.created_at;
-        expected_for_comparison.value = actual.value.clone();
-
-        assert_eq!(
-            *actual, expected_for_comparison,
-            "Complete user data mismatch"
-        );
+        assert_eq!(actual.id, expected.id);
+        assert_eq!(actual.username, expected.username);
+        assert_eq!(actual.email, expected.email);
+        assert_eq!(actual.dt, expected.dt);
+        assert_eq!(actual.note, expected.note);
+        assert_eq!(actual.value, "abc");
+        assert!(actual.unknown.is_empty());
     }
 
-    let cursor = connection
-        .query_as::<UserRow>("SELECT * FROM users WHERE id = 2")
+    let selected = connection
+        .query_as::<UserView>("SELECT ?fields FROM users WHERE id = ?")
+        .bind((2,))
+        .await?
+        .fetch_all()
         .await?;
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].username.0, "bob");
+    assert_eq!(selected[0].note, None);
+    assert!(selected[0].local.is_empty());
 
-    let specific_users = cursor.fetch_all().await?;
-    assert_eq!(specific_users.len(), 1);
-    assert_eq!(specific_users[0].id, 2);
-    assert_eq!(specific_users[0].username, "bob");
-    assert_eq!(specific_users[0].email, "bob@example.com");
+    // Explicit projections can use a different column order than the Rust struct.
+    let mut cursor = connection
+        .query("SELECT note, user_name FROM users WHERE id = 1")
+        .cursor_as::<UserView>()
+        .await?;
+    let selected = cursor.fetch().await?.unwrap();
+    assert_eq!(selected.username.0, "alice");
+    assert_eq!(selected.note.as_deref(), Some("sent an invite"));
+    assert!(cursor.fetch().await?.is_none());
 
     let _ = connection.exec("DROP TABLE users").await?;
     Ok(())
@@ -148,7 +158,7 @@ async fn test_orm() -> lake_driver::Result<()> {
 fn test_usage_patterns() {
     assert_eq!(
         UserRow::field_names(),
-        vec!["id", "user_name", "email", "dt"]
+        vec!["id", "user_name", "email", "dt", "note"]
     );
 
     let user = UserRow {
@@ -160,7 +170,8 @@ fn test_usage_patterns() {
     };
 
     let values = user.to_values();
-    assert_eq!(values.len(), 4);
+    assert_eq!(values.len(), 5);
+    assert_eq!(values[4], Value::Null);
 }
 
 #[allow(dead_code)]
@@ -202,15 +213,127 @@ fn test_field_exclusion() {
     let query_fields = UserRow::query_field_names();
     assert_eq!(
         query_fields,
-        vec!["id", "user_name", "email", "dt", "created_at", "value"]
+        vec![
+            "id",
+            "user_name",
+            "email",
+            "dt",
+            "note",
+            "created_at",
+            "value"
+        ]
     );
 
     // Test that insert fields exclude skip_serializing fields
     // Insert should exclude: created_at, value, unknown (all skip_serializing fields)
     let insert_fields = UserRow::insert_field_names();
-    assert_eq!(insert_fields, vec!["id", "user_name", "email", "dt"]);
+    assert_eq!(
+        insert_fields,
+        vec!["id", "user_name", "email", "dt", "note"]
+    );
 
     // For backward compatibility, field_names should match insert_fields
     let default_fields = UserRow::field_names();
     assert_eq!(default_fields, insert_fields);
+}
+
+#[derive(Debug)]
+struct ReadOnlyName(String);
+
+impl TryFrom<Value> for ReadOnlyName {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        String::try_from(value).map(Self)
+    }
+}
+
+#[derive(serde_bend, Debug)]
+#[serde_bend(read_only)]
+struct UserView {
+    #[serde_bend(rename = "user_name")]
+    username: ReadOnlyName,
+    #[serde_bend(skip_deserializing)]
+    local: String,
+    note: Option<String>,
+}
+
+fn make_row(columns: &[(&str, Value)]) -> Row {
+    let fields = columns
+        .iter()
+        .map(|(name, value)| Field {
+            name: (*name).to_owned(),
+            data_type: value.get_type(),
+        })
+        .collect();
+    let values = columns.iter().map(|(_, value)| value.clone()).collect();
+    Row::new(Schema::from_vec(fields).into(), values)
+}
+
+#[test]
+fn serde_bend_read_only_uses_column_names_and_skips_fields() {
+    assert_eq!(UserView::query_field_names(), ["user_name", "note"]);
+    let view = UserView::try_from(make_row(&[
+        ("note", "extra notes".into()),
+        ("ignored", false.into()),
+        ("user_name", "alice".into()),
+    ]))
+    .unwrap();
+    assert_eq!(view.username.0, "alice");
+    assert_eq!(view.note.as_deref(), Some("extra notes"));
+    assert_eq!(view.local, "");
+
+    let view = UserView::try_from(make_row(&[
+        ("user_name", "alice".into()),
+        ("note", Value::Null),
+    ]))
+    .unwrap();
+    assert_eq!(view.note, None);
+}
+
+#[test]
+fn serde_bend_rejects_missing_ambiguous_and_mismatched_columns() {
+    for (row, expected) in [
+        (
+            make_row(&[("username", "alice".into()), ("note", Value::Null)]),
+            "missing column",
+        ),
+        (
+            make_row(&[("user_name", "alice".into()), ("user_name", "bob".into())]),
+            "ambiguous column name",
+        ),
+        (
+            make_row(&[("user_name", false.into())]),
+            "cannot convert from Boolean",
+        ),
+    ] {
+        let error = UserView::try_from(row).unwrap_err();
+        assert!(matches!(error, Error::Convert(_)));
+        let message = error.to_string();
+        assert!(
+            message.contains("user_name") && message.contains(expected),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn serde_bend_nullable_write_does_not_require_clone_or_misread_rename() {
+    #[derive(serde_bend)]
+    struct NullableRow {
+        #[serde_bend(rename = "skip_serializing_flag")]
+        flag: Option<bool>,
+        note: Option<String>,
+    }
+
+    assert_eq!(
+        NullableRow::insert_field_names(),
+        ["skip_serializing_flag", "note"]
+    );
+    let row = NullableRow {
+        flag: Some(true),
+        note: None,
+    };
+    let values = row.to_values();
+    assert_eq!(values, [Value::Boolean(true), Value::Null]);
 }

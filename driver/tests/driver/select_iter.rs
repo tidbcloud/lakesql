@@ -116,8 +116,9 @@ async fn select_iter_tuple() {
 async fn select_iter_struct() {
     let (conn, table) = prepare_data("select_iter_struct").await;
 
-    use lake_driver::TryFromRow;
-    #[derive(TryFromRow)]
+    use lake_driver::serde_bend;
+    #[derive(serde_bend)]
+    #[serde_bend(read_only)]
     struct RowResult {
         i64: i64,
         u64: u64,
@@ -167,6 +168,7 @@ async fn select_iter_struct() {
     let sql_select = format!("SELECT * FROM `{table}`");
     let rows = conn.inner().query_iter(&sql_select).await.unwrap();
     let results = rows.try_collect::<RowResult>().await.unwrap();
+    assert_eq!(results.len(), expected.len());
     for (idx, v) in results.iter().enumerate() {
         let expected_row = &expected[idx];
         assert_eq!(v.i64, expected_row.i64);

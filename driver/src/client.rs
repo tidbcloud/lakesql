@@ -245,7 +245,7 @@ impl Connection {
     // ORM Methods
     pub fn query_as<T>(&self, sql: &str) -> ORMQueryBuilder<'_, T>
     where
-        T: TryFrom<Row> + RowORM,
+        T: FromRowORM,
         T::Error: std::fmt::Display,
     {
         ORMQueryBuilder::new(self, sql)
@@ -253,7 +253,7 @@ impl Connection {
 
     pub async fn insert<T>(&self, table_name: &str) -> Result<InsertCursor<'_, T>>
     where
-        T: Clone + RowORM,
+        T: RowORM,
     {
         Ok(InsertCursor::new(self, table_name.to_string()))
     }
@@ -266,7 +266,7 @@ pub struct QueryCursor<T> {
 
 impl<T> QueryCursor<T>
 where
-    T: TryFrom<Row>,
+    T: FromRowORM,
     T::Error: std::fmt::Display,
 {
     fn new(iter: RowIterator) -> Self {
@@ -279,11 +279,7 @@ where
     pub async fn fetch(&mut self) -> Result<Option<T>> {
         use tokio_stream::StreamExt;
         match self.iter.next().await {
-            Some(row) => {
-                let row = row?;
-                let typed_row = T::try_from(row).map_err(|e| Error::Parsing(e.to_string()))?;
-                Ok(Some(typed_row))
-            }
+            Some(row) => T::decode_row(row?).map(Some),
             None => Ok(None),
         }
     }
@@ -292,21 +288,25 @@ where
         self.fetch().await
     }
 
-    pub async fn fetch_all(self) -> Result<Vec<T>> {
-        self.iter.try_collect().await
+    pub async fn fetch_all(mut self) -> Result<Vec<T>> {
+        let mut rows = Vec::new();
+        while let Some(row) = self.fetch().await? {
+            rows.push(row);
+        }
+        Ok(rows)
     }
 }
 
 pub struct InsertCursor<'a, T> {
     connection: &'a Connection,
     table_name: String,
-    rows: Vec<T>,
-    _phantom: std::marker::PhantomData<T>,
+    rows: Vec<Vec<Value>>,
+    _phantom: std::marker::PhantomData<fn(&T)>,
 }
 
 impl<'a, T> InsertCursor<'a, T>
 where
-    T: Clone + RowORM,
+    T: RowORM,
 {
     fn new(connection: &'a Connection, table_name: String) -> Self {
         Self {
@@ -318,7 +318,7 @@ where
     }
 
     pub async fn write(&mut self, row: &T) -> Result<()> {
-        self.rows.push(row.clone());
+        self.rows.push(row.to_values());
         Ok(())
     }
 
@@ -341,8 +341,7 @@ where
         );
 
         let mut total_inserted = 0;
-        for row in &self.rows {
-            let values = row.to_values();
+        for values in self.rows {
             let json_values: Vec<serde_json::Value> =
                 values.into_iter().map(|v| v.to_json_value()).collect();
             let params = Params::QuestionParams(json_values);
@@ -370,7 +369,7 @@ pub struct ORMQueryBuilder<'a, T> {
 
 impl<'a, T> ORMQueryBuilder<'a, T>
 where
-    T: TryFrom<Row> + RowORM,
+    T: FromRowORM,
     T::Error: std::fmt::Display,
 {
     fn new(connection: &'a Connection, sql: &str) -> Self {
@@ -401,7 +400,7 @@ where
 
 impl<'a, T> std::future::IntoFuture for ORMQueryBuilder<'a, T>
 where
-    T: TryFrom<Row> + RowORM + Send + 'a,
+    T: FromRowORM + Send + 'a,
     T::Error: std::fmt::Display,
 {
     type Output = Result<QueryCursor<T>>;
@@ -507,7 +506,7 @@ impl<'a> QueryBuilder<'a> {
 
     pub async fn cursor_as<T>(self) -> Result<QueryCursor<T>>
     where
-        T: TryFrom<Row> + RowORM,
+        T: FromRowORM,
         T::Error: std::fmt::Display,
     {
         let sql_with_fields = replace_query_fields_placeholder(&self.sql, &T::query_field_names());
@@ -614,11 +613,41 @@ fn statement_has_dollar_placeholders(statement: Option<&Statement>) -> bool {
     false
 }
 
-// Add trait bounds for ORM functionality
-pub trait RowORM: TryFrom<Row> + Clone {
-    fn field_names() -> Vec<&'static str>; // For backward compatibility
-    fn query_field_names() -> Vec<&'static str>; // For SELECT queries (exclude skip_deserializing)
-    fn insert_field_names() -> Vec<&'static str>; // For INSERT statements (exclude skip_serializing)
+/// A struct that can be read from a query result using the ORM API.
+pub trait FromRowORM: TryFrom<Row> {
+    /// Columns to select when expanding `?fields`.
+    fn query_field_names() -> Vec<&'static str>;
+
+    #[doc(hidden)]
+    fn decode_row(row: Row) -> Result<Self>
+    where
+        Self::Error: std::fmt::Display,
+    {
+        Self::try_from(row).map_err(|e| Error::Parsing(e.to_string()))
+    }
+}
+
+/// A struct that can be read from a query result and written with `insert`.
+/// `serde_bend(read_only)` deliberately does not implement this trait.
+///
+/// ```compile_fail
+/// use lake_driver::{serde_bend, RowORM};
+///
+/// #[derive(serde_bend)]
+/// #[serde_bend(read_only)]
+/// struct BookView { title: String }
+///
+/// fn require_insertable<T: RowORM>() {}
+/// require_insertable::<BookView>();
+/// ```
+pub trait RowORM: FromRowORM {
+    /// Alias for `insert_field_names`.
+    fn field_names() -> Vec<&'static str> {
+        Self::insert_field_names()
+    }
+
+    /// Columns to write and the order in which `to_values` returns their values.
+    fn insert_field_names() -> Vec<&'static str>;
     fn to_values(&self) -> Vec<Value>;
 }
 

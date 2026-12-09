@@ -237,8 +237,8 @@ impl_tuple_from_value!(
     T22
 );
 
-// This macro implements TryFrom to Option for Nullable column
-macro_rules! impl_try_from_to_option {
+// Read and write conversions for nullable column types.
+macro_rules! impl_nullable_conversions {
     ($($t:ty),*) => {
         $(
             impl TryFrom<Value> for Option<$t> {
@@ -251,27 +251,34 @@ macro_rules! impl_try_from_to_option {
                             Ok(Some(inner))
                         },
                     }
+                }
+            }
 
+            impl From<&Option<$t>> for Value {
+                fn from(value: &Option<$t>) -> Self {
+                    value.as_ref().map_or(Value::Null, Value::from)
                 }
             }
         )*
     };
 }
 
-impl_try_from_to_option!(String);
-impl_try_from_to_option!(bool);
-impl_try_from_to_option!(u8);
-impl_try_from_to_option!(u16);
-impl_try_from_to_option!(u32);
-impl_try_from_to_option!(u64);
-impl_try_from_to_option!(i8);
-impl_try_from_to_option!(i16);
-impl_try_from_to_option!(i32);
-impl_try_from_to_option!(i64);
-impl_try_from_to_option!(f32);
-impl_try_from_to_option!(f64);
-impl_try_from_to_option!(NaiveDateTime);
-impl_try_from_to_option!(NaiveDate);
+impl_nullable_conversions!(
+    String,
+    bool,
+    u8,
+    u16,
+    u32,
+    u64,
+    i8,
+    i16,
+    i32,
+    i64,
+    f32,
+    f64,
+    NaiveDateTime,
+    NaiveDate
+);
 
 impl From<&String> for Value {
     fn from(s: &String) -> Self {

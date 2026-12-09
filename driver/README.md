@@ -127,10 +127,20 @@ let book_stats = conn.query("SELECT COUNT(*) FROM books").iter_ext().await?;
 
 ### ORM Support
 
-```rust
-use databend_driver::serde_bend;
+Use `#[derive(serde_bend)]` for a struct you want to query and insert. `Clone`
+is not required. For nullable fields such as `Option<String>`, `None` is
+written as SQL `NULL`.
 
-#[derive(serde_bend, Debug)]
+The derive reads by result column name, not position. If you rename a field
+with `#[serde_bend(rename = "...")]`, use that name in the SQL result. Extra
+columns are ignored; missing or ambiguous names are errors. A field marked
+`skip_deserializing` is omitted from `?fields` and initialized with `Default`.
+`skip_serializing` excludes a field from inserts.
+
+```rust
+use lake_driver::{params, serde_bend};
+
+#[derive(serde_bend, Clone, Debug)]
 struct Book {
     title: String,
     author: String,
@@ -138,8 +148,8 @@ struct Book {
     date: chrono::NaiveDate,
 }
 
-// Query as typed objects
-let cursor = conn.query_as::<Book>("SELECT * FROM books WHERE author = ?")
+// `?fields` expands to the columns Book reads, including publication_date.
+let cursor = conn.query_as::<Book>("SELECT ?fields FROM books WHERE author = ?")
     .bind(params!["Antoine de Saint-Exupéry"])
     .await?;
 
@@ -157,6 +167,28 @@ insert.write(&Book {
 }).await?;
 let inserted = insert.end().await?;
 ```
+
+Replace `#[derive(TryFromRow)]` with `#[derive(serde_bend)]` plus
+`#[serde_bend(read_only)]` when the struct is only used for reads. A read-only
+struct works with `query_as`, `cursor_as`, and `?fields`, but cannot be used with
+`insert`. Its field types only need the read conversion from `Value` (or
+`Default` for fields skipped on read).
+
+```rust
+use lake_driver::serde_bend;
+
+#[derive(serde_bend)]
+#[serde_bend(read_only)]
+struct BookView {
+    title: String,
+    #[serde_bend(rename = "publication_date")]
+    date: chrono::NaiveDate,
+    note: Option<String>,
+}
+```
+
+If you implemented `RowORM` by hand, move `query_field_names` to a separate
+`impl FromRowORM` and keep the insert methods in `impl RowORM`.
 
 ## Type Mapping
 
