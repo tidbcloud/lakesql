@@ -25,11 +25,12 @@ use crate::placeholder::PlaceholderVisitor;
 use crate::ConnectionInfo;
 use crate::Params;
 
+use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::Statement;
 use lake_client::PresignedResponse;
 use lake_driver_core::error::{Error, Result};
 use lake_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
-use lake_driver_core::value::Value;
+use lake_driver_core::value::{NumberValue, Value};
 use tokio_stream::StreamExt;
 
 use crate::rest_api::RestAPIConnection;
@@ -317,8 +318,18 @@ where
         }
     }
 
+    /// Buffer a row for insertion. A row containing a non-finite float is rejected.
     pub async fn write(&mut self, row: &T) -> Result<()> {
-        self.rows.push(row.to_values());
+        let values = row.to_values();
+        for (index, value) in values.iter().enumerate() {
+            if contains_non_finite_float(value) {
+                return Err(Error::BadArgument(format!(
+                    "cannot insert a non-finite float in ORM column {}",
+                    index + 1
+                )));
+            }
+        }
+        self.rows.push(values);
         Ok(())
     }
 
@@ -329,7 +340,7 @@ where
         let connection = self.connection;
         // Generate field names and values for INSERT (exclude skip_serializing)
         let field_names = T::insert_field_names();
-        let field_list = field_names.join(", ");
+        let field_list = quote_orm_columns(&field_names);
         let placeholder_list = (0..field_names.len())
             .map(|_| "?")
             .collect::<Vec<_>>()
@@ -353,10 +364,31 @@ where
     }
 }
 
-// Helper function to replace ?fields placeholder for queries
+// serde_json replaces non-finite floats with null, which would silently change the row.
+fn contains_non_finite_float(value: &Value) -> bool {
+    match value {
+        Value::Number(NumberValue::Float32(value)) => !value.is_finite(),
+        Value::Number(NumberValue::Float64(value)) => !value.is_finite(),
+        Value::Array(values) | Value::Tuple(values) => values.iter().any(contains_non_finite_float),
+        Value::Map(entries) => entries
+            .iter()
+            .any(|(key, value)| contains_non_finite_float(key) || contains_non_finite_float(value)),
+        Value::Vector(values) => values.iter().any(|value| !value.is_finite()),
+        _ => false,
+    }
+}
+
+// Field names are logical result labels. Quote them only when generating SQL.
+fn quote_orm_columns(field_names: &[&str]) -> String {
+    field_names
+        .iter()
+        .map(|name| QuotedIdent(name, '`').to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn replace_query_fields_placeholder(sql: &str, field_names: &[&str]) -> String {
-    let fields = field_names.join(", ");
-    sql.replace("?fields", &fields)
+    sql.replace("?fields", &quote_orm_columns(field_names))
 }
 
 // ORM Query Builder
@@ -654,6 +686,28 @@ pub trait RowORM: FromRowORM {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orm_projection_quotes_and_escapes_column_names() {
+        assert_eq!(
+            replace_query_fields_placeholder("SELECT ?fields FROM t", &["User ID", "has`tick"]),
+            "SELECT `User ID`, `has``tick` FROM t"
+        );
+    }
+
+    #[test]
+    fn orm_detects_nested_non_finite_floats() {
+        let value = Value::Array(vec![Value::Tuple(vec![Value::Map(vec![(
+            "key".into(),
+            Value::Vector(vec![f32::INFINITY]),
+        )])])]);
+        assert!(contains_non_finite_float(&value));
+        assert!(!contains_non_finite_float(&Value::Array(vec![
+            1.0_f32.into(),
+            1.0_f64.into(),
+            Value::Null,
+        ])));
+    }
 
     #[tokio::test]
     async fn rejects_removed_transport_schemes() {

@@ -129,12 +129,15 @@ let book_stats = conn.query("SELECT COUNT(*) FROM books").iter_ext().await?;
 
 Use `#[derive(serde_bend)]` for a struct you want to query and insert. `Clone`
 is not required. For nullable fields such as `Option<String>`, `None` is
-written as SQL `NULL`.
+written as SQL `NULL`. `insert.write()` rejects rows containing `NaN` or
+infinity before buffering them.
 
 The derive reads by result column name, not position. If you rename a field
-with `#[serde_bend(rename = "...")]`, use that name in the SQL result. Extra
-columns are ignored; missing or ambiguous names are errors. A field marked
-`skip_deserializing` is omitted from `?fields` and initialized with `Default`.
+with `#[serde_bend(rename = "...")]`, use the logical column name without SQL
+quotes (for example, `rename = "User ID"`). The driver quotes column names in
+`?fields` and generated inserts. Extra result columns are ignored; missing or
+ambiguous names are errors. A field marked `skip_deserializing` is omitted
+from `?fields` and initialized with `Default`.
 `skip_serializing` excludes a field from inserts.
 
 ```rust

@@ -154,6 +154,68 @@ async fn test_orm() -> lake_driver::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_orm_quoted_names_and_nullable_floats() -> lake_driver::Result<()> {
+    #[derive(serde_bend, Debug, PartialEq)]
+    struct Reading {
+        #[serde_bend(rename = "User ID")]
+        user_id: i32,
+        single_value: Option<f32>,
+        double_value: Option<f64>,
+    }
+
+    let connection = prepare().await;
+    let database = format!(
+        "orm_quoted_{}_{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    );
+    connection
+        .exec(&format!("CREATE DATABASE {database}"))
+        .await?;
+    let table = format!("{database}.readings");
+    let result: lake_driver::Result<()> = async {
+        connection
+            .exec(&format!(
+                "CREATE TABLE {table} (`User ID` INT NOT NULL, single_value FLOAT NULL, double_value DOUBLE NULL)"
+            ))
+            .await?;
+        let mut insert = connection.insert::<Reading>(&table).await?;
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(
+                insert.write(&Reading { user_id: 99, single_value: Some(invalid), double_value: None }).await,
+                Err(Error::BadArgument(message)) if message.contains("non-finite float")
+            ));
+        }
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                insert.write(&Reading { user_id: 99, single_value: None, double_value: Some(invalid) }).await,
+                Err(Error::BadArgument(message)) if message.contains("non-finite float")
+            ));
+        }
+        let expected = vec![
+            Reading { user_id: 1, single_value: Some(1.25), double_value: Some(-2.5) },
+            Reading { user_id: 2, single_value: None, double_value: None },
+        ];
+        for reading in &expected {
+            insert.write(reading).await?;
+        }
+        assert_eq!(insert.end().await?, 2);
+
+        let sql = format!("SELECT ?fields FROM {table} ORDER BY `User ID`");
+        let rows = connection.query_as::<Reading>(&sql).await?.fetch_all().await?;
+        assert_eq!(rows, expected);
+        let rows = connection.query(&sql).cursor_as::<Reading>().await?.fetch_all().await?;
+        assert_eq!(rows, expected);
+        Ok(())
+    }
+    .await;
+    let cleanup = connection.exec(&format!("DROP DATABASE {database}")).await;
+    result?;
+    cleanup?;
+    Ok(())
+}
+
 #[test]
 fn test_usage_patterns() {
     assert_eq!(
