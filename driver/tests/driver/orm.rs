@@ -223,7 +223,37 @@ async fn with_test_database(
     connection.exec(&format!("CREATE DATABASE {name}")).await?;
     let result = checks.await;
     let cleanup = connection.exec(&format!("DROP DATABASE {name}")).await;
-    result.and(cleanup.map(|_| ()))
+    test_database_result(name, result, cleanup.map(|_| ()))
+}
+
+fn test_database_result(
+    name: &str,
+    result: lake_driver::Result<()>,
+    cleanup: lake_driver::Result<()>,
+) -> lake_driver::Result<()> {
+    match (result, cleanup) {
+        (Err(check_error), Err(cleanup_error)) => Err(Error::BadArgument(format!(
+            "checks failed for test database {name}: {check_error}; DROP DATABASE also failed: {cleanup_error}"
+        ))),
+        (result, cleanup) => result.and(cleanup),
+    }
+}
+
+#[test]
+fn test_orm_reports_both_check_and_cleanup_errors() {
+    let error = test_database_result(
+        "orm_example",
+        Err(Error::BadArgument("comparison failed".into())),
+        Err(Error::IO("cleanup connection lost".into())),
+    )
+    .unwrap_err();
+    let Error::BadArgument(message) = error else {
+        panic!("unexpected error: {error}");
+    };
+    assert!(message.contains("orm_example"), "{message}");
+    assert!(message.contains("comparison failed"), "{message}");
+    assert!(message.contains("DROP DATABASE also failed"), "{message}");
+    assert!(message.contains("cleanup connection lost"), "{message}");
 }
 
 fn check_eq<T: PartialEq + Debug + ?Sized>(
