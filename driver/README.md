@@ -127,10 +127,32 @@ let book_stats = conn.query("SELECT COUNT(*) FROM books").iter_ext().await?;
 
 ### ORM Support
 
-```rust
-use databend_driver::serde_bend;
+Use `#[derive(serde_bend)]` for a struct you want to query and insert. `Clone`
+is not required. For nullable fields such as `Option<String>`, `None` is
+written as SQL `NULL`. `insert.write()` rejects rows containing `NaN` or
+infinity before buffering them.
 
-#[derive(serde_bend, Debug)]
+The derive reads result columns by position, not by name. Column k is read into
+the k-th field that is not marked `skip_deserializing`, in declaration order.
+A field marked `skip_deserializing` takes no column and is initialized with
+`Default`. `?fields` expands to the columns of exactly those fields, in the
+same order, so `SELECT ?fields` always lines up with the struct. If you write
+the column list yourself or use `SELECT *`, keep it in field order: columns of
+compatible types that are out of order are read into the wrong fields without
+an error. A result with fewer columns than the struct reads is an error;
+extra trailing columns are ignored.
+
+`#[serde_bend(rename = "...")]` changes only the column name generated for
+`?fields` and for inserts; it does not affect how results are read. Use the
+logical column name without SQL quotes (for example, `rename = "User ID"`).
+The driver quotes column names in `?fields` and generated inserts.
+`skip_serializing` excludes a field from inserts, which list the remaining
+fields in declaration order.
+
+```rust
+use lake_driver::{params, serde_bend};
+
+#[derive(serde_bend, Clone, Debug)]
 struct Book {
     title: String,
     author: String,
@@ -138,8 +160,8 @@ struct Book {
     date: chrono::NaiveDate,
 }
 
-// Query as typed objects
-let cursor = conn.query_as::<Book>("SELECT * FROM books WHERE author = ?")
+// `?fields` expands to the columns Book reads, including publication_date.
+let cursor = conn.query_as::<Book>("SELECT ?fields FROM books WHERE author = ?")
     .bind(params!["Antoine de Saint-Exupéry"])
     .await?;
 
@@ -157,6 +179,36 @@ insert.write(&Book {
 }).await?;
 let inserted = insert.end().await?;
 ```
+
+Replace `#[derive(TryFromRow)]` with `#[derive(serde_bend)]` plus
+`#[serde_bend(read_only)]` when the struct is only used for reads. Columns are
+still read by position, so existing queries keep working; unlike `TryFromRow`,
+extra trailing columns are ignored instead of rejected. A read-only struct
+works with `query_as`, `cursor_as`, and `?fields`, but cannot be used with
+`insert`. Its field types only need the read conversion from `Value` (or
+`Default` for fields skipped on read).
+
+```rust
+use lake_driver::serde_bend;
+
+#[derive(serde_bend)]
+#[serde_bend(read_only)]
+struct BookView {
+    title: String,
+    #[serde_bend(rename = "publication_date")]
+    date: chrono::NaiveDate,
+    note: Option<String>,
+}
+```
+
+If you implemented `RowORM` by hand, move `query_field_names` to a separate
+`impl FromRowORM` and keep the insert methods in `impl RowORM`.
+
+If you used `serde_bend` before this release, a `skip_deserializing` field
+used to occupy a column position when reading. It now takes none, which makes
+`SELECT ?fields` line up. If such a field sits before other read fields and
+you select its column anyway (for example with `SELECT *`), drop that column
+from the query, or the following fields are read from the wrong columns.
 
 ## Type Mapping
 

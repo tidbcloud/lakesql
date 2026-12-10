@@ -32,7 +32,7 @@ use anyhow::Result;
 use async_recursion::async_recursion;
 use chrono::NaiveDateTime;
 use databend_common_ast::parser::all_reserved_keywords;
-use lake_driver::{Client, Connection, LoadMethod, ServerStats, TryFromRow};
+use lake_driver::{serde_bend, Client, Connection, LoadMethod, ServerStats};
 use log::error;
 use once_cell::sync::Lazy;
 use rustyline::config::Builder;
@@ -244,7 +244,8 @@ impl Session {
             println!("Server version: {version}");
         }
 
-        #[derive(TryFromRow)]
+        #[derive(serde_bend)]
+        #[serde_bend(read_only)]
         struct LicenseInfo {
             license_issuer: String,
             license_type: String,

@@ -25,11 +25,12 @@ use crate::placeholder::PlaceholderVisitor;
 use crate::ConnectionInfo;
 use crate::Params;
 
+use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::Statement;
 use lake_client::PresignedResponse;
 use lake_driver_core::error::{Error, Result};
 use lake_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
-use lake_driver_core::value::Value;
+use lake_driver_core::value::{NumberValue, Value};
 use tokio_stream::StreamExt;
 
 use crate::rest_api::RestAPIConnection;
@@ -245,7 +246,7 @@ impl Connection {
     // ORM Methods
     pub fn query_as<T>(&self, sql: &str) -> ORMQueryBuilder<'_, T>
     where
-        T: TryFrom<Row> + RowORM,
+        T: FromRowORM,
         T::Error: std::fmt::Display,
     {
         ORMQueryBuilder::new(self, sql)
@@ -253,7 +254,7 @@ impl Connection {
 
     pub async fn insert<T>(&self, table_name: &str) -> Result<InsertCursor<'_, T>>
     where
-        T: Clone + RowORM,
+        T: RowORM,
     {
         Ok(InsertCursor::new(self, table_name.to_string()))
     }
@@ -266,7 +267,7 @@ pub struct QueryCursor<T> {
 
 impl<T> QueryCursor<T>
 where
-    T: TryFrom<Row>,
+    T: FromRowORM,
     T::Error: std::fmt::Display,
 {
     fn new(iter: RowIterator) -> Self {
@@ -279,11 +280,7 @@ where
     pub async fn fetch(&mut self) -> Result<Option<T>> {
         use tokio_stream::StreamExt;
         match self.iter.next().await {
-            Some(row) => {
-                let row = row?;
-                let typed_row = T::try_from(row).map_err(|e| Error::Parsing(e.to_string()))?;
-                Ok(Some(typed_row))
-            }
+            Some(row) => T::decode_row(row?).map(Some),
             None => Ok(None),
         }
     }
@@ -292,21 +289,25 @@ where
         self.fetch().await
     }
 
-    pub async fn fetch_all(self) -> Result<Vec<T>> {
-        self.iter.try_collect().await
+    pub async fn fetch_all(mut self) -> Result<Vec<T>> {
+        let mut rows = Vec::new();
+        while let Some(row) = self.fetch().await? {
+            rows.push(row);
+        }
+        Ok(rows)
     }
 }
 
 pub struct InsertCursor<'a, T> {
     connection: &'a Connection,
     table_name: String,
-    rows: Vec<T>,
-    _phantom: std::marker::PhantomData<T>,
+    rows: Vec<Vec<Value>>,
+    _phantom: std::marker::PhantomData<fn(&T)>,
 }
 
 impl<'a, T> InsertCursor<'a, T>
 where
-    T: Clone + RowORM,
+    T: RowORM,
 {
     fn new(connection: &'a Connection, table_name: String) -> Self {
         Self {
@@ -317,8 +318,18 @@ where
         }
     }
 
+    /// Buffer a row for insertion. A row containing a non-finite float is rejected.
     pub async fn write(&mut self, row: &T) -> Result<()> {
-        self.rows.push(row.clone());
+        let values = row.to_values();
+        for (index, value) in values.iter().enumerate() {
+            if contains_non_finite_float(value) {
+                return Err(Error::BadArgument(format!(
+                    "cannot insert a non-finite float in ORM column {}",
+                    index + 1
+                )));
+            }
+        }
+        self.rows.push(values);
         Ok(())
     }
 
@@ -329,7 +340,7 @@ where
         let connection = self.connection;
         // Generate field names and values for INSERT (exclude skip_serializing)
         let field_names = T::insert_field_names();
-        let field_list = field_names.join(", ");
+        let field_list = quote_orm_columns(&field_names);
         let placeholder_list = (0..field_names.len())
             .map(|_| "?")
             .collect::<Vec<_>>()
@@ -341,8 +352,7 @@ where
         );
 
         let mut total_inserted = 0;
-        for row in &self.rows {
-            let values = row.to_values();
+        for values in self.rows {
             let json_values: Vec<serde_json::Value> =
                 values.into_iter().map(|v| v.to_json_value()).collect();
             let params = Params::QuestionParams(json_values);
@@ -354,10 +364,31 @@ where
     }
 }
 
-// Helper function to replace ?fields placeholder for queries
+// serde_json replaces non-finite floats with null, which would silently change the row.
+fn contains_non_finite_float(value: &Value) -> bool {
+    match value {
+        Value::Number(NumberValue::Float32(value)) => !value.is_finite(),
+        Value::Number(NumberValue::Float64(value)) => !value.is_finite(),
+        Value::Array(values) | Value::Tuple(values) => values.iter().any(contains_non_finite_float),
+        Value::Map(entries) => entries
+            .iter()
+            .any(|(key, value)| contains_non_finite_float(key) || contains_non_finite_float(value)),
+        Value::Vector(values) => values.iter().any(|value| !value.is_finite()),
+        _ => false,
+    }
+}
+
+// Field names are logical result labels. Quote them only when generating SQL.
+fn quote_orm_columns(field_names: &[&str]) -> String {
+    field_names
+        .iter()
+        .map(|name| QuotedIdent(name, '`').to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn replace_query_fields_placeholder(sql: &str, field_names: &[&str]) -> String {
-    let fields = field_names.join(", ");
-    sql.replace("?fields", &fields)
+    sql.replace("?fields", &quote_orm_columns(field_names))
 }
 
 // ORM Query Builder
@@ -370,7 +401,7 @@ pub struct ORMQueryBuilder<'a, T> {
 
 impl<'a, T> ORMQueryBuilder<'a, T>
 where
-    T: TryFrom<Row> + RowORM,
+    T: FromRowORM,
     T::Error: std::fmt::Display,
 {
     fn new(connection: &'a Connection, sql: &str) -> Self {
@@ -401,7 +432,7 @@ where
 
 impl<'a, T> std::future::IntoFuture for ORMQueryBuilder<'a, T>
 where
-    T: TryFrom<Row> + RowORM + Send + 'a,
+    T: FromRowORM + Send + 'a,
     T::Error: std::fmt::Display,
 {
     type Output = Result<QueryCursor<T>>;
@@ -507,7 +538,7 @@ impl<'a> QueryBuilder<'a> {
 
     pub async fn cursor_as<T>(self) -> Result<QueryCursor<T>>
     where
-        T: TryFrom<Row> + RowORM,
+        T: FromRowORM,
         T::Error: std::fmt::Display,
     {
         let sql_with_fields = replace_query_fields_placeholder(&self.sql, &T::query_field_names());
@@ -614,17 +645,79 @@ fn statement_has_dollar_placeholders(statement: Option<&Statement>) -> bool {
     false
 }
 
-// Add trait bounds for ORM functionality
-pub trait RowORM: TryFrom<Row> + Clone {
-    fn field_names() -> Vec<&'static str>; // For backward compatibility
-    fn query_field_names() -> Vec<&'static str>; // For SELECT queries (exclude skip_deserializing)
-    fn insert_field_names() -> Vec<&'static str>; // For INSERT statements (exclude skip_serializing)
+/// A struct that can be read from a query result using the ORM API.
+pub trait FromRowORM: TryFrom<Row> {
+    /// Columns to select when expanding `?fields`.
+    fn query_field_names() -> Vec<&'static str>;
+
+    #[doc(hidden)]
+    fn decode_row(row: Row) -> Result<Self>
+    where
+        Self::Error: std::fmt::Display,
+    {
+        Self::try_from(row).map_err(|e| Error::Parsing(e.to_string()))
+    }
+}
+
+/// A struct that can be read from a query result and written with `insert`.
+/// `serde_bend(read_only)` deliberately does not implement this trait.
+///
+/// ```compile_fail
+/// use lake_driver::{serde_bend, RowORM};
+///
+/// #[derive(serde_bend)]
+/// #[serde_bend(read_only)]
+/// struct BookView { title: String }
+///
+/// fn require_insertable<T: RowORM>() {}
+/// require_insertable::<BookView>();
+/// ```
+pub trait RowORM: FromRowORM {
+    /// Alias for `insert_field_names`.
+    fn field_names() -> Vec<&'static str> {
+        Self::insert_field_names()
+    }
+
+    /// Columns to write and the order in which `to_values` returns their values.
+    fn insert_field_names() -> Vec<&'static str>;
     fn to_values(&self) -> Vec<Value>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orm_quoted_columns_work_with_client_side_binding() {
+        let fields = ["User ID", "有`?`号"];
+        let sql = format!(
+            "INSERT INTO t ({}) VALUES (?, ?)",
+            quote_orm_columns(&fields)
+        );
+        assert_eq!(
+            Params::from((1, 7)).replace(&sql),
+            "INSERT INTO t (`User ID`, `有``?``号`) VALUES (1, 7)"
+        );
+        let sql = replace_query_fields_placeholder("SELECT ?fields FROM t WHERE id = ?", &fields);
+        assert_eq!(
+            Params::from((7,)).replace(&sql),
+            "SELECT `User ID`, `有``?``号` FROM t WHERE id = 7"
+        );
+    }
+
+    #[test]
+    fn orm_detects_nested_non_finite_floats() {
+        let value = Value::Array(vec![Value::Tuple(vec![Value::Map(vec![(
+            "key".into(),
+            Value::Vector(vec![f32::INFINITY]),
+        )])])]);
+        assert!(contains_non_finite_float(&value));
+        assert!(!contains_non_finite_float(&Value::Array(vec![
+            1.0_f32.into(),
+            1.0_f64.into(),
+            Value::Null,
+        ])));
+    }
 
     #[tokio::test]
     async fn rejects_removed_transport_schemes() {
