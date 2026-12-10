@@ -53,22 +53,23 @@ pub mod _macro_internal {
             ConvertError::new(std::any::type_name::<T>(), format!("column {name:?}"))
                 .with_message(reason)
         };
-        let mut matches = schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter(|(_, field)| field.name == name);
-        let (index, field) = matches
-            .next()
-            .ok_or_else(|| error("missing column".into()))?;
-        if matches.next().is_some() {
-            return Err(error("ambiguous column name; use a unique alias".into()).into());
-        }
+        let index = match schema.column_index(name) {
+            None => return Err(error("missing column".into()).into()),
+            Some(None) => {
+                return Err(error("ambiguous column name; use a unique alias".into()).into());
+            }
+            Some(Some(index)) => index,
+        };
         let value = row
             .values()
             .get(index)
             .ok_or_else(|| error("missing value".into()))?;
-        T::try_from(value.clone())
-            .map_err(|_| error(format!("cannot convert from {}", field.data_type)).into())
+        T::try_from(value.clone()).map_err(|_| {
+            error(format!(
+                "cannot convert from {}",
+                schema.fields()[index].data_type
+            ))
+            .into()
+        })
     }
 }

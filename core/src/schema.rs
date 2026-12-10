@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use crate::SchemaField as APISchemaField;
 
@@ -170,17 +171,39 @@ pub struct Field {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Schema(Vec<Field>);
+pub struct Schema {
+    fields: Vec<Field>,
+    column_indices: OnceLock<HashMap<String, Option<usize>>>,
+}
 
 pub type SchemaRef = Arc<Schema>;
 
 impl Schema {
     pub fn fields(&self) -> &[Field] {
-        &self.0
+        &self.fields
     }
 
     pub fn from_vec(fields: Vec<Field>) -> Self {
-        Self(fields)
+        Self {
+            fields,
+            column_indices: OnceLock::new(),
+        }
+    }
+
+    /// Looks up an exact column name. `None` means missing; `Some(None)` means ambiguous.
+    #[doc(hidden)]
+    pub fn column_index(&self, name: &str) -> Option<Option<usize>> {
+        let indices = self.column_indices.get_or_init(|| {
+            let mut indices = HashMap::with_capacity(self.fields.len());
+            for (index, field) in self.fields.iter().enumerate() {
+                indices
+                    .entry(field.name.clone())
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(index));
+            }
+            indices
+        });
+        indices.get(name).copied()
     }
 }
 
@@ -322,7 +345,7 @@ impl TryFrom<Vec<APISchemaField>> for Schema {
             .into_iter()
             .map(Field::try_from)
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self(fields))
+        Ok(Self::from_vec(fields))
     }
 }
 
@@ -451,7 +474,7 @@ impl TryFrom<ArrowSchemaRef> for Schema {
             .iter()
             .map(Field::try_from)
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self(fields))
+        Ok(Self::from_vec(fields))
     }
 }
 
@@ -529,6 +552,76 @@ mod test {
     use std::vec;
 
     use super::*;
+
+    #[test]
+    fn column_index_distinguishes_missing_and_duplicate_names() {
+        let schema = Schema::from_vec(
+            ["id", "value", "ID", "id", "id"]
+                .into_iter()
+                .map(|name| Field {
+                    name: name.into(),
+                    data_type: DataType::String,
+                })
+                .collect(),
+        );
+        assert!(schema.column_indices.get().is_none());
+        assert_eq!(schema.column_index("id"), Some(None));
+        assert_eq!(schema.column_index("value"), Some(Some(1)));
+        assert_eq!(schema.column_index("ID"), Some(Some(2)));
+        assert_eq!(schema.column_index("missing"), None);
+    }
+
+    #[test]
+    #[ignore = "manual benchmark"]
+    fn wide_schema_column_lookup_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ROWS: usize = 10_000;
+        let schema = Schema::from_vec(
+            (0..100)
+                .map(|i| Field {
+                    name: format!("col_{i:03}"),
+                    data_type: DataType::String,
+                })
+                .collect(),
+        );
+        let names = schema
+            .fields()
+            .iter()
+            .rev()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>();
+
+        let start = Instant::now();
+        for _ in 0..ROWS {
+            for &name in &names {
+                let name = black_box(name);
+                let mut matches = schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, field)| field.name == name);
+                let (index, _) = matches.next().unwrap();
+                assert!(matches.next().is_none());
+                black_box(index);
+            }
+        }
+        let scanned = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..ROWS {
+            for &name in &names {
+                let index = schema.column_index(black_box(name)).flatten().unwrap();
+                black_box(index);
+            }
+        }
+        let indexed = start.elapsed();
+        eprintln!(
+            "{} columns × {ROWS} rows: scan {scanned:?}, indexed {indexed:?} ({:.1}x speedup)",
+            names.len(),
+            scanned.as_secs_f64() / indexed.as_secs_f64()
+        );
+    }
 
     #[test]
     fn decodes_timestamp_ntz_from_type_desc_and_arrow() {

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fmt::Debug;
+use std::future::Future;
+
 use chrono::{NaiveDate, NaiveDateTime};
 use lake_driver::{serde_bend, Client, Connection, Error, Field, Row, Schema, Value};
 
@@ -176,11 +179,8 @@ async fn test_orm_quoted_names_and_nullable_floats() -> lake_driver::Result<()> 
         std::process::id(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap()
     );
-    connection
-        .exec(&format!("CREATE DATABASE {database}"))
-        .await?;
     let table = format!("{database}.readings");
-    let result: lake_driver::Result<()> = async {
+    with_test_database(&connection, &database, async {
         connection
             .exec(&format!(
                 "CREATE TABLE {table} (`User ID` INT NOT NULL, `has``tick` INT NOT NULL, single_value FLOAT NULL, double_value DOUBLE NULL)"
@@ -188,16 +188,14 @@ async fn test_orm_quoted_names_and_nullable_floats() -> lake_driver::Result<()> 
             .await?;
         let mut insert = connection.insert::<Reading>(&table).await?;
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert!(matches!(
+            expect_non_finite_error(
                 insert.write(&Reading { user_id: 99, reading_id: 99, single_value: Some(invalid), double_value: None }).await,
-                Err(Error::BadArgument(message)) if message.contains("non-finite float")
-            ));
+            )?;
         }
         for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(matches!(
+            expect_non_finite_error(
                 insert.write(&Reading { user_id: 99, reading_id: 99, single_value: None, double_value: Some(invalid) }).await,
-                Err(Error::BadArgument(message)) if message.contains("non-finite float")
-            ));
+            )?;
         }
         let expected = vec![
             Reading { user_id: 1, reading_id: 7, single_value: Some(1.25), double_value: Some(-2.5) },
@@ -206,19 +204,77 @@ async fn test_orm_quoted_names_and_nullable_floats() -> lake_driver::Result<()> 
         for reading in &expected {
             insert.write(reading).await?;
         }
-        assert_eq!(insert.end().await?, 2);
+        check_eq(&insert.end().await?, &2, "inserted row count")?;
 
         let sql = format!("SELECT ?fields FROM {table} WHERE `has``tick` >= ? ORDER BY `User ID`");
         let rows = connection.query_as::<Reading>(&sql).bind((8,)).await?.fetch_all().await?;
-        assert_eq!(rows, expected[1..]);
+        check_eq(rows.as_slice(), &expected[1..], "query_as rows")?;
         let rows = connection.query(&sql).bind((7,)).cursor_as::<Reading>().await?.fetch_all().await?;
-        assert_eq!(rows, expected);
-        Ok(())
+        check_eq(&rows, &expected, "cursor_as rows")
+    })
+    .await
+}
+
+async fn with_test_database(
+    connection: &Connection,
+    name: &str,
+    checks: impl Future<Output = lake_driver::Result<()>>,
+) -> lake_driver::Result<()> {
+    connection.exec(&format!("CREATE DATABASE {name}")).await?;
+    let result = checks.await;
+    let cleanup = connection.exec(&format!("DROP DATABASE {name}")).await;
+    result.and(cleanup.map(|_| ()))
+}
+
+fn check_eq<T: PartialEq + Debug + ?Sized>(
+    actual: &T,
+    expected: &T,
+    label: &str,
+) -> lake_driver::Result<()> {
+    if actual != expected {
+        return Err(Error::BadArgument(format!(
+            "{label}: expected {expected:?}, got {actual:?}"
+        )));
     }
+    Ok(())
+}
+
+fn expect_non_finite_error(result: lake_driver::Result<()>) -> lake_driver::Result<()> {
+    match result {
+        Err(Error::BadArgument(message)) if message.contains("non-finite float") => Ok(()),
+        other => Err(Error::BadArgument(format!(
+            "expected non-finite float error, got {other:?}"
+        ))),
+    }
+}
+
+#[tokio::test]
+async fn test_orm_disposable_database_cleaned_after_failed_comparison() -> lake_driver::Result<()> {
+    let connection = prepare().await;
+    let database = format!(
+        "orm_clean_{}_{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    );
+    let result = with_test_database(&connection, &database, async {
+        connection
+            .exec(&format!("CREATE TABLE {database}.probe (id INT)"))
+            .await?;
+        check_eq(&2, &1, "deliberately failing comparison")
+    })
     .await;
-    let cleanup = connection.exec(&format!("DROP DATABASE {database}")).await;
-    result?;
-    cleanup?;
+    let database_row = connection
+        .query("SELECT name FROM system.databases WHERE name = ?")
+        .bind((database,))
+        .one()
+        .await?;
+    assert!(
+        database_row.is_none(),
+        "the failed comparison left its database behind"
+    );
+    assert!(
+        matches!(result, Err(Error::BadArgument(message)) if message == "deliberately failing comparison: expected 1, got 2")
+    );
     Ok(())
 }
 
