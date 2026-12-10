@@ -47,28 +47,41 @@ fn expand(item: &DeriveInput) -> syn::Result<TokenStream> {
         .collect::<syn::Result<Vec<_>>>()?;
     let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
 
+    // Result columns are matched by position: the k-th column is read into the
+    // k-th field that is not `skip_deserializing`. `?fields` lists the same
+    // fields in the same order, so `SELECT ?fields` always lines up.
+    let mut read_index = 0usize;
     let from_row_fields = fields.iter().map(|(field, options)| {
         let field_name = &field.ident;
         if options.skip_deserializing {
             quote_spanned! {field.span() => #field_name: ::core::default::Default::default(), }
         } else {
+            let index = read_index;
+            read_index += 1;
             let column_name = &options.column_name;
             let field_type = &field.ty;
             quote_spanned! {field.span() =>
                 #field_name: ::lake_driver::_macro_internal::decode_orm_field::<#field_type>(
-                    &schema, &row, #column_name,
+                    &schema, &mut values, #index, #column_name,
                 )?,
             }
         }
     });
+    // Struct literal fields are evaluated in source order, which keeps the
+    // shared column iterator aligned with the field positions above.
+    let from_row_fields = from_row_fields.collect::<Vec<_>>();
     let query_field_names = fields
         .iter()
         .filter(|(_, options)| !options.skip_deserializing)
         .map(|(_, options)| &options.column_name);
-    let read_schema = fields
-        .iter()
-        .any(|(_, options)| !options.skip_deserializing)
-        .then(|| quote! { let schema = row.schema(); });
+    let read_values = if read_index > 0 {
+        quote! {
+            let schema = row.schema();
+            let mut values = row.into_iter();
+        }
+    } else {
+        quote! { let _ = row; }
+    };
 
     let write_impls = if read_only {
         quote! {}
@@ -117,7 +130,7 @@ fn expand(item: &DeriveInput) -> syn::Result<TokenStream> {
             type Error = ::lake_driver::Error;
 
             fn try_from(row: ::lake_driver::Row) -> ::lake_driver::Result<Self> {
-                #read_schema
+                #read_values
                 Ok(Self { #(#from_row_fields)* })
             }
         }

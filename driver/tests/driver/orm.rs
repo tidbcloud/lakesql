@@ -143,9 +143,9 @@ async fn test_orm() -> lake_driver::Result<()> {
     assert_eq!(selected[0].note, None);
     assert!(selected[0].local.is_empty());
 
-    // Explicit projections can use a different column order than the Rust struct.
+    // Explicit projections are read by position; result labels need not match.
     let mut cursor = connection
-        .query("SELECT note, user_name FROM users WHERE id = 1")
+        .query("SELECT user_name AS name_alias, note AS note_alias FROM users WHERE id = 1")
         .cursor_as::<UserView>()
         .await?;
     let selected = cursor.fetch().await?.unwrap();
@@ -425,12 +425,15 @@ fn make_row(columns: &[(&str, Value)]) -> Row {
 }
 
 #[test]
-fn serde_bend_read_only_uses_column_names_and_skips_fields() {
+fn serde_bend_read_only_reads_by_position_and_skips_fields() {
+    // `local` is skip_deserializing, so it takes no column: column 1 is read into
+    // `username` and column 2 into `note`. `?fields` lists the same columns.
     assert_eq!(UserView::query_field_names(), ["user_name", "note"]);
+    // Result labels are not used for matching, and trailing columns are ignored.
     let view = UserView::try_from(make_row(&[
-        ("note", "extra notes".into()),
+        ("name_alias", "alice".into()),
+        ("note_alias", "extra notes".into()),
         ("ignored", false.into()),
-        ("user_name", "alice".into()),
     ]))
     .unwrap();
     assert_eq!(view.username.0, "alice");
@@ -443,31 +446,53 @@ fn serde_bend_read_only_uses_column_names_and_skips_fields() {
     ]))
     .unwrap();
     assert_eq!(view.note, None);
+
+    // Two fields may read the same column name; `?fields` selects it twice.
+    #[derive(serde_bend, Debug)]
+    #[serde_bend(read_only)]
+    struct Price {
+        #[serde_bend(rename = "amount")]
+        raw: String,
+        #[serde_bend(rename = "amount")]
+        copy: String,
+    }
+    assert_eq!(Price::query_field_names(), ["amount", "amount"]);
+    let price = Price::try_from(make_row(&[
+        ("amount", "100".into()),
+        ("amount", "100".into()),
+    ]))
+    .unwrap();
+    assert_eq!((price.raw.as_str(), price.copy.as_str()), ("100", "100"));
 }
 
 #[test]
-fn serde_bend_rejects_missing_ambiguous_and_mismatched_columns() {
+fn serde_bend_rejects_missing_and_mismatched_columns() {
     for (row, expected) in [
         (
-            make_row(&[("username", "alice".into()), ("note", Value::Null)]),
-            "missing column",
+            make_row(&[("user_name", "alice".into())]),
+            [
+                "column 2",
+                "missing column for `note`",
+                // The closing quote checks for "1 column", not "1 columns".
+                "the result has 1 column\"",
+            ],
         ),
         (
-            make_row(&[("user_name", "alice".into()), ("user_name", "bob".into())]),
-            "ambiguous column name",
-        ),
-        (
-            make_row(&[("user_name", false.into())]),
-            "cannot convert from Boolean",
+            // A reordered projection with incompatible types names both columns.
+            make_row(&[("note", false.into()), ("user_name", "alice".into())]),
+            [
+                "column 1 `note`",
+                "expected column `user_name`",
+                "cannot convert from Boolean",
+            ],
         ),
     ] {
         let error = UserView::try_from(row).unwrap_err();
         assert!(matches!(error, Error::Convert(_)));
         let message = error.to_string();
-        assert!(
-            message.contains("user_name") && message.contains(expected),
-            "{message}"
-        );
+        for part in expected {
+            assert!(message.contains(part), "{message}");
+        }
     }
 }
 
