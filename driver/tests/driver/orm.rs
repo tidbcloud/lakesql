@@ -160,11 +160,17 @@ async fn test_orm_quoted_names_and_nullable_floats() -> lake_driver::Result<()> 
     struct Reading {
         #[serde_bend(rename = "User ID")]
         user_id: i32,
+        #[serde_bend(rename = "has`tick")]
+        reading_id: i32,
         single_value: Option<f32>,
         double_value: Option<f64>,
     }
 
-    let connection = prepare().await;
+    let dsn = option_env!("TEST_LAKE_DSN").unwrap_or(DEFAULT_DSN);
+    let separator = if dsn.contains('?') { '&' } else { '?' };
+    let connection = Client::new(format!("{dsn}{separator}server_side_params=disable"))
+        .get_conn()
+        .await?;
     let database = format!(
         "orm_quoted_{}_{}",
         std::process::id(),
@@ -177,35 +183,35 @@ async fn test_orm_quoted_names_and_nullable_floats() -> lake_driver::Result<()> 
     let result: lake_driver::Result<()> = async {
         connection
             .exec(&format!(
-                "CREATE TABLE {table} (`User ID` INT NOT NULL, single_value FLOAT NULL, double_value DOUBLE NULL)"
+                "CREATE TABLE {table} (`User ID` INT NOT NULL, `has``tick` INT NOT NULL, single_value FLOAT NULL, double_value DOUBLE NULL)"
             ))
             .await?;
         let mut insert = connection.insert::<Reading>(&table).await?;
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(matches!(
-                insert.write(&Reading { user_id: 99, single_value: Some(invalid), double_value: None }).await,
+                insert.write(&Reading { user_id: 99, reading_id: 99, single_value: Some(invalid), double_value: None }).await,
                 Err(Error::BadArgument(message)) if message.contains("non-finite float")
             ));
         }
         for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(matches!(
-                insert.write(&Reading { user_id: 99, single_value: None, double_value: Some(invalid) }).await,
+                insert.write(&Reading { user_id: 99, reading_id: 99, single_value: None, double_value: Some(invalid) }).await,
                 Err(Error::BadArgument(message)) if message.contains("non-finite float")
             ));
         }
         let expected = vec![
-            Reading { user_id: 1, single_value: Some(1.25), double_value: Some(-2.5) },
-            Reading { user_id: 2, single_value: None, double_value: None },
+            Reading { user_id: 1, reading_id: 7, single_value: Some(1.25), double_value: Some(-2.5) },
+            Reading { user_id: 2, reading_id: 8, single_value: None, double_value: None },
         ];
         for reading in &expected {
             insert.write(reading).await?;
         }
         assert_eq!(insert.end().await?, 2);
 
-        let sql = format!("SELECT ?fields FROM {table} ORDER BY `User ID`");
-        let rows = connection.query_as::<Reading>(&sql).await?.fetch_all().await?;
-        assert_eq!(rows, expected);
-        let rows = connection.query(&sql).cursor_as::<Reading>().await?.fetch_all().await?;
+        let sql = format!("SELECT ?fields FROM {table} WHERE `has``tick` >= ? ORDER BY `User ID`");
+        let rows = connection.query_as::<Reading>(&sql).bind((8,)).await?.fetch_all().await?;
+        assert_eq!(rows, expected[1..]);
+        let rows = connection.query(&sql).bind((7,)).cursor_as::<Reading>().await?.fetch_all().await?;
         assert_eq!(rows, expected);
         Ok(())
     }

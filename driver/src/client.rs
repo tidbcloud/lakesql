@@ -688,10 +688,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn orm_projection_quotes_and_escapes_column_names() {
+    fn orm_quoted_columns_work_with_client_side_binding() {
+        let fields = ["User ID", "有`?`号"];
+        let sql = format!(
+            "INSERT INTO t ({}) VALUES (?, ?)",
+            quote_orm_columns(&fields)
+        );
         assert_eq!(
-            replace_query_fields_placeholder("SELECT ?fields FROM t", &["User ID", "has`tick"]),
-            "SELECT `User ID`, `has``tick` FROM t"
+            Params::from((1, 7)).replace(&sql),
+            "INSERT INTO t (`User ID`, `有``?``号`) VALUES (1, 7)"
+        );
+        let sql = replace_query_fields_placeholder("SELECT ?fields FROM t WHERE id = ?", &fields);
+        assert_eq!(
+            Params::from((7,)).replace(&sql),
+            "SELECT `User ID`, `有``?``号` FROM t WHERE id = 7"
         );
     }
 
