@@ -26,7 +26,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_stream::StreamExt;
 use tokio_util::io::ReaderStream;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, RequestKind, Result};
 
 pub type Reader = Box<dyn AsyncRead + Send + Sync + Unpin + 'static>;
 
@@ -42,6 +42,29 @@ pub struct PresignedResponse {
     pub method: String,
     pub headers: BTreeMap<String, String>,
     pub url: String,
+}
+
+impl PresignedResponse {
+    /// Validate the shape of a PRESIGN result before returning it to a caller.
+    #[doc(hidden)]
+    pub fn validate_from_server(&self, upload: bool) -> Result<()> {
+        let method = if upload { "PUT" } else { "GET" };
+        let url = reqwest::Url::parse(&self.url)
+            .map_err(|_| Error::protocol("invalid URL in PRESIGN result".into()))?;
+        if self.method != method
+            || url.host_str().is_none()
+            || !matches!(url.scheme(), "http" | "https")
+            || self.headers.iter().any(|(k, v)| {
+                k.parse::<reqwest::header::HeaderName>().is_err()
+                    || v.parse::<reqwest::header::HeaderValue>().is_err()
+            })
+        {
+            return Err(Error::protocol(
+                "invalid method, URL or headers in PRESIGN result".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Storage requests never share warehouse cookies, authentication or proxy settings.
@@ -81,7 +104,7 @@ fn public_address(ip: IpAddr) -> bool {
 
 impl PresignOptions {
     async fn client(&self, presigned: &PresignedResponse, method: &str) -> Result<HttpClient> {
-        let invalid = || Error::BadArgument("Unsafe presigned storage URL or method".into());
+        let invalid = || Error::bad_argument("Unsafe presigned storage URL or method".into());
         let url = reqwest::Url::parse(&presigned.url).map_err(|_| invalid())?;
         if presigned.method != method
             || !url.username().is_empty()
@@ -103,7 +126,7 @@ impl PresignOptions {
         } else {
             tokio::net::lookup_host((host, port))
                 .await
-                .map_err(|_| Error::IO("Storage DNS lookup failed".into()))?
+                .map_err(|_| Error::io("Storage DNS lookup failed".into()))?
                 .collect()
         };
         if addresses.is_empty()
@@ -152,16 +175,21 @@ pub async fn presign_upload_with_options(
     }
     builder = builder.header("Content-Length", size.to_string());
     let stream = Body::wrap_stream(ReaderStream::new(data));
-    let resp = builder
-        .body(stream)
-        .send()
+    let request = builder.body(stream).build().map_err(Error::from_build)?;
+    let sent = |e: Error| {
+        e.with_attempts(1)
+            .with_request_kind(RequestKind::UploadToStage)
+    };
+    let resp = client
+        .execute(request)
         .await
-        .map_err(|_| Error::IO("Presigned upload request failed".into()))?;
+        .map_err(|e| sent(Error::from_send(e, false)))?;
     let status = resp.status();
     match status {
         StatusCode::OK => Ok(()),
-        _ => Err(Error::IO(format!(
-            "Upload with presigned url failed: {status}"
+        _ => Err(sent(Error::http_status_message(
+            status,
+            "presigned storage upload failed".into(),
         ))),
     }
 }
@@ -180,34 +208,40 @@ pub async fn presign_download_with_options(
 ) -> Result<u64> {
     let client = options.client(&presigned, "GET").await?;
     if let Some(p) = local_path.parent() {
-        tokio::fs::create_dir_all(p).await?;
+        tokio::fs::create_dir_all(p)
+            .await
+            .map_err(|e| Error::file_io("create directory", p, e))?;
     }
     let mut builder = client.get(presigned.url);
     for (k, v) in presigned.headers {
         builder = builder.header(k, v);
     }
 
-    let resp = builder
-        .send()
+    let request = builder.build().map_err(Error::from_build)?;
+    let sent = |e: Error| {
+        e.with_attempts(1)
+            .with_request_kind(RequestKind::DownloadFromStage)
+    };
+    let resp = client
+        .execute(request)
         .await
-        .map_err(|_| Error::IO("Presigned download request failed".into()))?;
+        .map_err(|e| sent(Error::from_send(e, false)))?;
     let status = resp.status();
     match status {
         StatusCode::OK => {
             let mut file = tokio::fs::File::create(local_path).await?;
             let mut body = resp.bytes_stream();
             while let Some(chunk) = body.next().await {
-                file.write_all(
-                    &chunk.map_err(|_| Error::IO("Presigned download response failed".into()))?,
-                )
-                .await?;
+                file.write_all(&chunk.map_err(|e| sent(Error::from_body(e)))?)
+                    .await?;
             }
             file.flush().await?;
             let metadata = file.metadata().await?;
             Ok(metadata.len())
         }
-        _ => Err(Error::IO(format!(
-            "Download with presigned url failed: {status}"
+        _ => Err(sent(Error::http_status_message(
+            status,
+            "presigned storage download failed".into(),
         ))),
     }
 }

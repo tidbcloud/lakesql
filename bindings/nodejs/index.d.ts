@@ -32,7 +32,27 @@ export type {
   ValueOptions,
 } from "./native";
 
-// Augment the native return type of queryIter() with the methods installed by index.js.
+/**
+ * Properties of the `Error` that a driver call rejects with, or that
+ * `RowIterator.next()` resolves to.
+ */
+export interface LakeError extends Error {
+  /** The SQLSTATE, same as `sqlState` (as in node-postgres). */
+  code: string;
+  /** Databend error code, for errors the server reported. */
+  errorCode?: number;
+  /** SQLSTATE: sent by the server, or mapped from `errorCode` for older servers. */
+  sqlState: string;
+  /** ID of the query the error belongs to, if known. */
+  queryId?: string;
+  /**
+   * How many times the driver sent the failed request, including the first:
+   * above 1 if it retried; 0 if no request was sent.
+   */
+  attempts: number;
+}
+
+// Augment the native type so queryIter() sees the methods installed by index.js.
 declare module "./native" {
   interface RowIterator {
     [Symbol.asyncIterator](): AsyncGenerator<Exclude<Awaited<ReturnType<RowIterator["next"]>>, null>, void, unknown>;

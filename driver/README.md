@@ -7,6 +7,27 @@ TiDB Cloud Lake REST SQL client
 
 ## Usage
 
+### Structured errors
+
+`lake_driver::Error` exposes `sql_state()`, `code()`, `query_id()` and
+`attempts()`. `code()` is the numeric server error code when available;
+`sql_state()` also classifies client-side failures and maps numeric codes from
+older servers. `query_id()` helps locate a query but does not prove it was sent.
+`attempts()` counts sends of the failed request, including the first; it is zero
+for errors raised before sending and for local result conversions.
+
+Match on `sql_state()` instead of the old `Error` enum variants or formatted
+error text. For example, `22023` means an invalid argument, `08P01` means the
+response does not follow the protocol, and `22000` means a valid value could not
+be converted to the requested Rust type. `08001` means the request did not reach
+a server that could run it; `08007` means the outcome is unknown, so do not
+blindly retry a statement that can have side effects.
+
+`TryFrom<Row>` for tuples and the existing row derives now return the driver's
+`Error`, so callers returning `lake_driver::Result` can use `?` directly.
+Replace `params.merge(other)` with `params.try_merge(other)?` to handle a
+mismatched binding style without panicking.
+
 ### REST connection options
 
 - `catalog=<name>` sets the initial catalog. In `lake://root@localhost:8000/db1?catalog=iceberg`, `db1` is resolved in the `iceberg` catalog.

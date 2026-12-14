@@ -15,7 +15,6 @@
 use crate::auth::{AccessTokenAuth, AccessTokenFileAuth, Auth, BasicAuth};
 use crate::capability::Capability;
 use crate::client_mgr::{GLOBAL_CLIENT_MANAGER, GLOBAL_RUNTIME};
-use crate::error_code::ResponseWithErrorCode;
 use crate::global_cookie_store::GlobalCookieStore;
 use crate::login::{decode_login_version, LoginRequest};
 use crate::presign::{
@@ -50,7 +49,7 @@ use serde::{de, Deserialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
-use std::io::ErrorKind;
+use std::io::ErrorKind as IoErrorKind;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -73,6 +72,8 @@ const HEADER_SESSION_ID: &str = "X-DATABEND-SESSION-ID";
 const CONTENT_TYPE_ARROW: &str = "application/vnd.apache.arrow.stream";
 const CONTENT_TYPE_ARROW_OR_JSON: &str = "application/vnd.apache.arrow.stream";
 const DEFAULT_USERNAME: &str = "root";
+
+use crate::{mask_secrets, ErrorKind};
 
 mod owned_queries;
 mod query_cancel;
@@ -105,6 +106,19 @@ struct HttpResponseData {
     status: StatusCode,
     headers: HeaderMap,
     body: Bytes,
+    attempts: u32,
+}
+
+impl HttpResponseData {
+    fn is_from_gateway(&self) -> bool {
+        self.headers
+            .get("x-databend-query-source")
+            .is_some_and(|v| v == "gateway")
+    }
+
+    fn status_error(&self) -> Error {
+        Error::http_status_from(self.status, &self.body, self.is_from_gateway())
+    }
 }
 
 #[derive(Default)]
@@ -235,14 +249,14 @@ impl APIClient {
         while let Some(err) = source {
             if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
                 match io_err.kind() {
-                    ErrorKind::TimedOut
-                    | ErrorKind::UnexpectedEof
-                    | ErrorKind::ConnectionReset
-                    | ErrorKind::ConnectionAborted
-                    | ErrorKind::BrokenPipe
-                    | ErrorKind::NotConnected
-                    | ErrorKind::WouldBlock
-                    | ErrorKind::Interrupted => return true,
+                    IoErrorKind::TimedOut
+                    | IoErrorKind::UnexpectedEof
+                    | IoErrorKind::ConnectionReset
+                    | IoErrorKind::ConnectionAborted
+                    | IoErrorKind::BrokenPipe
+                    | IoErrorKind::NotConnected
+                    | IoErrorKind::WouldBlock
+                    | IoErrorKind::Interrupted => return true,
                     _ => {}
                 }
             }
@@ -277,31 +291,13 @@ impl APIClient {
             .map(|v| v.to_string())
     }
 
-    fn with_request_context(
-        reqwest_error: ReqwestError,
-        request_kind: &RequestKind,
-        request: &Request,
-        retry_times: Option<u32>,
-    ) -> Error {
-        let error: Error = reqwest_error.into();
-        let error = error.with_context(request_kind.clone());
-        let error = if let Some(retry_times) = retry_times {
-            error.with_retry_times(retry_times)
-        } else {
-            error
-        };
-        if let Some(query_id) = Self::request_query_id(request) {
-            error.with_query_id(query_id)
-        } else {
-            error
-        }
-    }
-
-    fn status_body_to_error(status: StatusCode, body: &[u8]) -> Error {
-        match serde_json::from_slice::<ResponseWithErrorCode>(body) {
-            Ok(resp) => Error::from_status_error_code(status, resp.error),
-            Err(_) => Error::response_error(status, body),
-        }
+    fn request_error(error: Error, kind: RequestKind, id: Option<&str>, attempts: u32) -> Error {
+        let mut error = error
+            .with_request_kind(kind)
+            .or_query_id(id)
+            .with_attempts(attempts);
+        error.map_text(&|text| *text = mask_secrets(text));
+        error
     }
 
     pub async fn new(dsn: &str, name: Option<String>) -> Result<Arc<Self>> {
@@ -344,7 +340,9 @@ impl APIClient {
 
         if !u.username().is_empty() {
             let password = u.password().unwrap_or_default();
-            let password = percent_decode_str(password).decode_utf8()?;
+            let password = percent_decode_str(password)
+                .decode_utf8()
+                .map_err(|_| Error::bad_argument("invalid UTF-8 in DSN password".into()))?;
             client.auth = Arc::new(BasicAuth::new(u.username(), password));
         }
 
@@ -362,7 +360,7 @@ impl APIClient {
                     client.wait_time_secs = Some(v.parse()?);
                 }
                 "max_rows_in_buffer" | "max_rows_per_page" => {
-                    return Err(Error::BadArgument(format!(
+                    return Err(Error::bad_argument(format!(
                         "DSN option {k} has been removed; omit it to use server defaults"
                     )));
                 }
@@ -380,7 +378,7 @@ impl APIClient {
                         "on" => PresignMode::On,
                         "off" => PresignMode::Off,
                         _ => {
-                            return Err(Error::BadArgument(format!(
+                            return Err(Error::bad_argument(format!(
                             "Invalid value for presign: {v}, should be one of auto/detect/on/off"
                         )))
                         }
@@ -403,14 +401,14 @@ impl APIClient {
                     "disable" => scheme = "http",
                     "require" | "enable" => scheme = "https",
                     _ => {
-                        return Err(Error::BadArgument(format!(
+                        return Err(Error::bad_argument(format!(
                             "Invalid value for sslmode: {v}"
                         )))
                     }
                 },
                 "presign_allow_private" => {
                     client.presign_allow_private = v.parse().map_err(|_| {
-                        Error::BadArgument("presign_allow_private must be true or false".into())
+                        Error::bad_argument("presign_allow_private must be true or false".into())
                     })?;
                 }
                 "tls_ca_file" => {
@@ -423,7 +421,7 @@ impl APIClient {
                     client.auth = Arc::new(AccessTokenFileAuth::new(v));
                 }
                 "private_key_file" | "private_key_passphrase_file" => {
-                    return Err(Error::BadArgument(format!(
+                    return Err(Error::bad_argument(format!(
                         "DSN option {k} has been removed; use password or access token authentication instead"
                     )));
                 }
@@ -432,7 +430,9 @@ impl APIClient {
                         "disable" => true,
                         "enable" => false,
                         _ => {
-                            return Err(Error::BadArgument(format!("Invalid value for login: {v}")))
+                            return Err(Error::bad_argument(format!(
+                                "Invalid value for login: {v}"
+                            )))
                         }
                     }
                 }
@@ -441,14 +441,14 @@ impl APIClient {
                         "disable" => true,
                         "enable" => false,
                         _ => {
-                            return Err(Error::BadArgument(format!(
+                            return Err(Error::bad_argument(format!(
                                 "Invalid value for server_side_params: {v}"
                             )))
                         }
                     }
                 }
                 "body_format" => {
-                    return Err(Error::BadArgument(
+                    return Err(Error::bad_argument(
                         "DSN option body_format has been removed; use query_result_format instead"
                             .into(),
                     ));
@@ -458,7 +458,7 @@ impl APIClient {
                     match v.as_str() {
                         "json" | "arrow" => client.query_result_format = v.to_string(),
                         _ => {
-                            return Err(Error::BadArgument(format!(
+                            return Err(Error::bad_argument(format!(
                                 "Invalid value for query_result_format: {v}"
                             )))
                         }
@@ -718,26 +718,30 @@ impl APIClient {
         // headers
         let query_id = self.gen_query_id();
         let mut submission = QuerySubmission::new(self, query_id.clone());
-        let mut headers = self.make_headers(Some(&query_id))?;
         let accept_arrow = self.accepts_arrow() && !force_json_body;
-        if accept_arrow {
-            debug!("accept arrow data");
-            headers.insert(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_ARROW_OR_JSON));
-            req = req.with_arrow();
-        }
-
-        if need_sticky {
-            if let Some(node_id) = self.last_node_id() {
-                headers.insert(HEADER_STICKY_NODE, node_id.parse()?);
+        let request = (|| {
+            let mut headers = self.make_headers(Some(&query_id))?;
+            if accept_arrow {
+                debug!("accept arrow data");
+                headers.insert(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_ARROW_OR_JSON));
+                req = req.with_arrow();
             }
-        }
-        let builder = self.cli.post(endpoint).json(&req);
-        let request = self
-            .auth
-            .wrap(builder)?
-            .headers(headers.clone())
-            .timeout(self.page_request_timeout)
-            .build()?;
+
+            if need_sticky {
+                if let Some(node_id) = self.last_node_id() {
+                    headers.insert(HEADER_STICKY_NODE, node_id.parse()?);
+                }
+            }
+            let builder = self.cli.post(endpoint).json(&req);
+            Ok::<_, Error>(
+                self.auth
+                    .wrap(builder)?
+                    .headers(headers.clone())
+                    .timeout(self.page_request_timeout)
+                    .build()?,
+            )
+        })()
+        .map_err(|e| Self::request_error(e, RequestKind::QueryStart, Some(&query_id), 0))?;
         let response = self
             .query_request_helper(
                 request,
@@ -766,17 +770,16 @@ impl APIClient {
         submitted_id: Option<&str>,
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
         let is_first = submitted_id.is_some();
-        let status = response.status;
-        if status != StatusCode::OK {
-            let error = Self::status_body_to_error(status, &response.body);
-            if !is_first {
-                if let Error::Logic(code, ec) = &error {
-                    if *code == StatusCode::NOT_FOUND {
-                        return Err(Error::QueryNotFound(ec.message.clone()));
-                    }
-                }
-            }
-            return Err(error);
+        let kind = if is_first {
+            RequestKind::QueryStart
+        } else {
+            RequestKind::QueryPage
+        };
+        let error = |e: Error, id: Option<&str>| {
+            Self::request_error(e, kind.clone(), id.or(submitted_id), response.attempts)
+        };
+        if response.status != StatusCode::OK {
+            return Err(error(response.status_error(), None));
         }
         let is_arrow_data = Self::is_arrow_data(&response.headers);
         if is_first {
@@ -790,18 +793,23 @@ impl APIClient {
                 debug!("received arrow data");
             }
             let cursor = std::io::Cursor::new(response.body.as_ref());
-            let stream = StreamReader::try_new(cursor, None)
-                .map_err(|e| Error::Decode(format!("failed to decode arrow stream: {e}")))?;
+            let stream = StreamReader::try_new(cursor, None).map_err(|e| {
+                error(
+                    Error::protocol(format!("failed to decode arrow stream: {e}")),
+                    None,
+                )
+            })?;
             let schema = stream.schema();
             let Some(header) = schema.metadata.get("response_header") else {
-                return Err(Error::Decode(
-                    "missing response_header metadata in arrow payload".to_string(),
+                return Err(error(
+                    Error::protocol("missing response_header metadata in arrow payload".into()),
+                    None,
                 ));
             };
             reader = Some(stream);
-            json_from_slice(header.as_bytes())?
+            json_from_slice(header.as_bytes()).map_err(|e| error(e, None))?
         } else {
-            json_from_slice(&response.body)?
+            json_from_slice(&response.body).map_err(|e| error(e, None))?
         };
         if let Some(submitted_id) = submitted_id {
             let outcome = if resp.error.is_none() && resp.next_uri.is_some() {
@@ -829,14 +837,22 @@ impl APIClient {
                             // No Pages will be built, but the query may still run.
                             self.release_owned_query(&resp.id);
                         }
-                        return Err(Error::Decode(format!("failed to decode arrow batch: {e}")));
+                        return Err(error(
+                            Error::protocol(format!("failed to decode arrow batch: {e}")),
+                            Some(&resp.id),
+                        ));
                     }
                 }
             }
         }
         self.handle_session(&resp.session).await;
         if let Some(err) = &resp.error {
-            return Err(Error::QueryFailed(err.clone()));
+            return Err(error(
+                Error::new(ErrorKind::QueryFailed(
+                    err.clone().with_origin(response.is_from_gateway()),
+                )),
+                Some(&resp.id),
+            ));
         }
         if is_first {
             self.handle_warnings(&resp);
@@ -871,7 +887,9 @@ impl APIClient {
         let response = self
             .send_page_request(query_id, next_uri, node_id, accept_arrow)
             .await?;
-        self.handle_page(response, None).await
+        self.handle_page(response, None)
+            .await
+            .map_err(|e| e.or_query_id(Some(query_id)).after_acceptance())
     }
 
     async fn send_page_request(
@@ -883,7 +901,7 @@ impl APIClient {
     ) -> Result<HttpResponseData> {
         let endpoint = self.endpoint.join(next_uri)?;
         if endpoint.origin() != self.endpoint.origin() {
-            return Err(Error::BadArgument(
+            return Err(Error::bad_argument(
                 "query page URL must use the configured endpoint origin".to_string(),
             ));
         }
@@ -924,13 +942,13 @@ impl APIClient {
         };
         let mut endpoint = self.endpoint.join("/v1/query/")?;
         if matches!(query_id, "" | "." | "..") {
-            return Err(Error::BadArgument(
+            return Err(Error::bad_argument(
                 "invalid query ID for the query endpoint".into(),
             ));
         }
         endpoint
             .path_segments_mut()
-            .map_err(|()| Error::BadArgument("invalid query endpoint".into()))?
+            .map_err(|()| Error::bad_argument("invalid query endpoint".into()))?
             .pop_if_empty()
             .extend([query_id, method]);
         let headers = self.make_headers(Some(query_id))?;
@@ -941,11 +959,15 @@ impl APIClient {
         if let Some(node_id) = node_id {
             builder = builder.header(HEADER_STICKY_NODE, node_id)
         }
-        let resp = self.auth.wrap(builder)?.headers(headers).send().await?;
+        let resp = self
+            .send_once(
+                self.auth.wrap(builder)?.headers(headers),
+                request_kind.clone(),
+                query_id,
+            )
+            .await?;
         if resp.status() != 200 {
-            return Err(Error::response_error(resp.status(), &resp.bytes().await?)
-                .with_context(request_kind)
-                .with_query_id(query_id));
+            return Err(Self::response_status_error(resp, request_kind, query_id).await);
         }
         Ok(())
     }
@@ -1023,24 +1045,24 @@ impl APIClient {
         let sql = format!("PRESIGN UPLOAD {stage}");
         let resp = self.query_all_inner(&sql, true, None).await?;
         if resp.data.len() != 1 {
-            return Err(Error::Decode(
+            return Err(Error::protocol(
                 "Empty response from server for presigned request".to_string(),
             ));
         }
         if resp.data[0].len() != 3 {
-            return Err(Error::Decode(
+            return Err(Error::protocol(
                 "Invalid response from server for presigned request".to_string(),
             ));
         }
         // resp.data[0]: [ "PUT", "{\"host\":\"s3.us-east-2.amazonaws.com\"}", "https://s3.us-east-2.amazonaws.com/query-storage-xxxxx/tnxxxxx/stage/user/xxxx/xxx?" ]
         let method = resp.data[0][0].clone().unwrap_or_default();
         if method != "PUT" {
-            return Err(Error::Decode(format!(
+            return Err(Error::protocol(format!(
                 "Invalid method for presigned upload request: {method}"
             )));
         }
         let headers: BTreeMap<String, String> =
-            serde_json::from_str(resp.data[0][1].clone().unwrap_or("{}".to_string()).as_str())?;
+            json_from_slice(resp.data[0][1].as_deref().unwrap_or("{}").as_bytes())?;
         let url = resp.data[0][2].clone().unwrap_or_default();
         Ok(PresignedResponse {
             method,
@@ -1088,17 +1110,16 @@ impl APIClient {
         let form = Form::new().part("upload", part);
         let builder = self.cli.put(endpoint);
         let resp = self
-            .auth
-            .wrap(builder)?
-            .headers(headers)
-            .multipart(form)
-            .send()
+            .send_once(
+                self.auth.wrap(builder)?.headers(headers).multipart(form),
+                RequestKind::UploadToStage,
+                &query_id,
+            )
             .await?;
-        let status = resp.status();
-        if status != 200 {
-            return Err(Error::response_error(status, &resp.bytes().await?)
-                .with_context(RequestKind::UploadToStage)
-                .with_query_id(query_id));
+        if resp.status() != StatusCode::OK {
+            return Err(
+                Self::response_status_error(resp, RequestKind::UploadToStage, &query_id).await,
+            );
         }
         Ok(())
     }
@@ -1145,7 +1166,13 @@ impl APIClient {
             .expect("serialize session state should not fail");
         headers.insert(HEADER_QUERY_CONTEXT, session.parse()?);
         let form = Form::new().part("upload", part);
-        let resp = builder.headers(headers).multipart(form).send().await?;
+        let resp = self
+            .send_once(
+                builder.headers(headers).multipart(form),
+                RequestKind::StreamingLoad,
+                &query_id,
+            )
+            .await?;
         let status = resp.status();
         if let Some(value) = resp.headers().get(HEADER_QUERY_CONTEXT) {
             let decoded = value
@@ -1162,12 +1189,16 @@ impl APIClient {
             }
         };
         if status != 200 {
-            return Err(Error::response_error(status, &resp.bytes().await?)
-                .with_context(RequestKind::StreamingLoad)
-                .with_query_id(query_id));
+            return Err(
+                Self::response_status_error(resp, RequestKind::StreamingLoad, &query_id).await,
+            );
         }
-        let resp = resp.json::<LoadResponse>().await?;
-        Ok(resp)
+        let context = |e| Self::request_error(e, RequestKind::StreamingLoad, Some(&query_id), 1);
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| context(Error::from_body(e)))?;
+        json_from_slice(&body).map_err(context)
     }
 
     async fn login(&mut self) -> Result<()> {
@@ -1189,7 +1220,8 @@ impl APIClient {
         let response = self
             .query_request_helper(request, true, RequestKind::Login, None)
             .await?;
-        let server_version = decode_login_version(response.status, &response.body)?;
+        let server_version = decode_login_version(response.status, &response.body)
+            .map_err(|e| Self::request_error(e, RequestKind::Login, None, response.attempts))?;
         if let Some(session_id) = response
             .headers
             .get(HEADER_SESSION_ID)
@@ -1239,10 +1271,15 @@ impl APIClient {
             .query_request_helper(request, true, RequestKind::Heartbeat, None)
             .await?;
         if response.status != StatusCode::OK {
-            return Err(Self::status_body_to_error(response.status, &response.body)
-                .with_context(RequestKind::Heartbeat));
+            return Err(Self::request_error(
+                response.status_error(),
+                RequestKind::Heartbeat,
+                None,
+                response.attempts,
+            ));
         }
-        let json: Value = json_from_slice(&response.body)?;
+        let json: Value = json_from_slice(&response.body)
+            .map_err(|e| Self::request_error(e, RequestKind::Heartbeat, None, response.attempts))?;
         let session_id = self.session_id.as_str();
         info!("[session {session_id}] heartbeat completed");
         if let Some(queries_to_remove) = json.get("queries_to_remove") {
@@ -1302,17 +1339,21 @@ impl APIClient {
         // A detached KILL statement must not be replayed if it could have
         // executed: a second attempt would report the now-killed ID as missing.
         let allow_replay = !matches!(request_kind, RequestKind::QueryKill);
-        let mut retries = 0;
+        let query_id = Self::request_query_id(&request);
+        let mut maybe_sent = false;
+        let mut retries: u32 = 0;
         let max_retries = self.retry_count;
         let retry_delay = Duration::from_secs(self.retry_delay_secs);
 
         let clone_request = |request: &Request| {
             request
                 .try_clone()
-                .ok_or_else(|| Error::BadArgument("request not cloneable".to_string()))
+                .ok_or_else(|| Error::bad_argument("request not cloneable".to_string()))
         };
         loop {
-            let req = clone_request(&request)?;
+            let req = clone_request(&request).map_err(|e| {
+                Self::request_error(e, request_kind.clone(), query_id.as_deref(), retries)
+            })?;
             let previously_may_have_reached_server = submission
                 .as_deref_mut()
                 .map(QuerySubmission::begin_attempt)
@@ -1320,6 +1361,7 @@ impl APIClient {
             let response = match self.cli.execute(req).await {
                 Ok(response) => response,
                 Err(err) => {
+                    maybe_sent |= !(err.is_connect() || err.is_builder());
                     if err.is_connect() {
                         if let Some(state) = submission.as_mut() {
                             state.attempt_not_sent(previously_may_have_reached_server);
@@ -1329,11 +1371,11 @@ impl APIClient {
                         .filter(|_| allow_replay || err.is_connect())
                     {
                         if retries >= max_retries.saturating_sub(1) {
-                            return Err(Self::with_request_context(
-                                err,
-                                &request_kind,
-                                &request,
-                                Some(retries),
+                            return Err(Self::request_error(
+                                Error::from_send(err, maybe_sent),
+                                request_kind,
+                                query_id.as_deref(),
+                                retries + 1,
                             ));
                         }
                         retries += 1;
@@ -1341,23 +1383,24 @@ impl APIClient {
                             "retry {}/{} for {} due to: {} (error: {}), retrying after {} seconds",
                             retries,
                             max_retries,
-                            request.url(),
+                            request.url().path(),
                             reason,
-                            err,
+                            err.without_url(),
                             retry_delay.as_secs(),
                         );
                         sleep(jitter(retry_delay)).await;
                         continue;
                     }
-                    return Err(Self::with_request_context(
-                        err,
-                        &request_kind,
-                        &request,
-                        Some(retries),
+                    return Err(Self::request_error(
+                        Error::from_send(err, maybe_sent),
+                        request_kind,
+                        query_id.as_deref(),
+                        retries + 1,
                     ));
                 }
             };
 
+            maybe_sent = true;
             let status = response.status();
             let headers = response.headers().clone();
             let body = match response.bytes().await {
@@ -1368,11 +1411,11 @@ impl APIClient {
                         allow_replay && !matches!(request_kind, RequestKind::QueryStart)
                     }) {
                         if retries >= max_retries.saturating_sub(1) {
-                            return Err(Self::with_request_context(
-                                err,
-                                &request_kind,
-                                &request,
-                                Some(retries),
+                            return Err(Self::request_error(
+                                Error::from_body(err),
+                                request_kind,
+                                query_id.as_deref(),
+                                retries + 1,
                             ));
                         }
                         retries += 1;
@@ -1380,29 +1423,37 @@ impl APIClient {
                             "retry {}/{} for {} due to: {} (error: {}), retrying after {} seconds",
                             retries,
                             max_retries,
-                            request.url(),
+                            request.url().path(),
                             reason,
-                            err,
+                            err.without_url(),
                             retry_delay.as_secs(),
                         );
                         sleep(jitter(retry_delay)).await;
                         continue;
                     }
-                    return Err(Self::with_request_context(
-                        err,
-                        &request_kind,
-                        &request,
-                        Some(retries),
+                    return Err(Self::request_error(
+                        Error::from_body(err),
+                        request_kind,
+                        query_id.as_deref(),
+                        retries + 1,
                     ));
                 }
             };
 
-            if retry_if_503 && allow_replay && status == StatusCode::SERVICE_UNAVAILABLE {
+            let gateway = headers
+                .get("x-databend-query-source")
+                .is_some_and(|v| v == "gateway");
+            let retry_503 = retry_if_503
+                && allow_replay
+                && status == StatusCode::SERVICE_UNAVAILABLE
+                && (!gateway || Error::http_status_from(status, &body, gateway).is_not_forwarded());
+            if retry_503 {
                 if retries >= max_retries.saturating_sub(1) {
                     return Ok(HttpResponseData {
                         status,
                         headers,
                         body,
+                        attempts: retries + 1,
                     });
                 }
                 retries += 1;
@@ -1410,7 +1461,7 @@ impl APIClient {
                     "retry {}/{} for {} due to: service unavailable (503), server may be starting, retrying after {} seconds",
                     retries,
                     max_retries,
-                    request.url(),
+                    request.url().path(),
                     retry_delay.as_secs()
                 );
                 sleep(jitter(retry_delay)).await;
@@ -1424,12 +1475,18 @@ impl APIClient {
                 retries += 1;
                 request.headers_mut().remove(reqwest::header::AUTHORIZATION);
                 let builder = RequestBuilder::from_parts(self.cli.clone(), request);
-                request = self.auth.wrap(builder)?.build()?;
+                request = self
+                    .auth
+                    .wrap(builder)
+                    .and_then(|builder| builder.build().map_err(Error::from_build))
+                    .map_err(|e| {
+                        Self::request_error(e, request_kind.clone(), query_id.as_deref(), retries)
+                    })?;
                 warn!(
                     "retry {}/{} for {} due to: authentication token reloaded, retrying after {} seconds",
                     retries,
                     max_retries,
-                    request.url(),
+                    request.url().path(),
                     retry_delay.as_secs()
                 );
                 sleep(jitter(retry_delay)).await;
@@ -1440,13 +1497,49 @@ impl APIClient {
                 status,
                 headers,
                 body,
+                attempts: retries + 1,
             });
         }
     }
 
+    async fn send_once(
+        &self,
+        builder: RequestBuilder,
+        kind: RequestKind,
+        id: &str,
+    ) -> Result<reqwest::Response> {
+        let request = builder
+            .build()
+            .map_err(|e| Self::request_error(Error::from_build(e), kind.clone(), Some(id), 0))?;
+        self.cli
+            .execute(request)
+            .await
+            .map_err(|e| Self::request_error(Error::from_send(e, false), kind, Some(id), 1))
+    }
+
+    async fn response_status_error(
+        response: reqwest::Response,
+        kind: RequestKind,
+        id: &str,
+    ) -> Error {
+        let status = response.status();
+        let gateway = response
+            .headers()
+            .get("x-databend-query-source")
+            .is_some_and(|v| v == "gateway");
+        let error = match response.bytes().await {
+            Ok(body) => Error::http_status_from(status, &body, gateway),
+            Err(e) => Error::from_body(e),
+        };
+        Self::request_error(error, kind, Some(id), 1)
+    }
+
     pub async fn logout(http_client: HttpClient, request: Request, session_id: &str) {
         if let Err(err) = http_client.execute(request).await {
-            error!("[session {session_id}] logout request failed: {err}");
+            error!(
+                "[session {session_id}] logout request failed: {}",
+                err.without_url()
+            );
         } else {
             info!("[session {session_id}] logout success");
         };
@@ -1526,9 +1619,11 @@ where
     T: Deserialize<'a>,
 {
     serde_json::from_slice::<T>(body).map_err(|e| {
-        Error::Decode(format!(
-            "fail to decode JSON response: {e}, body: {}",
-            String::from_utf8_lossy(body)
+        Error::protocol(format!(
+            "invalid JSON response ({:?}, line {}, column {})",
+            e.classify(),
+            e.line(),
+            e.column()
         ))
     })
 }
@@ -1655,7 +1750,7 @@ mod test {
         }
         let result = APIClient::from_dsn("lake://localhost/db1?server_side_params=off").await;
         assert!(
-            matches!(result, Err(Error::BadArgument(message)) if message.contains("server_side_params"))
+            matches!(result, Err(e) if e.sql_state() == "22023" && e.to_string().contains("server_side_params"))
         );
         Ok(())
     }
@@ -1680,7 +1775,7 @@ mod test {
             let dsn = format!("lake://localhost/?{option}={value}");
             let result = APIClient::from_dsn(&dsn).await;
             assert!(
-                matches!(result, Err(Error::BadArgument(message)) if message.contains(option) && message.contains(hint)),
+                matches!(result, Err(e) if e.sql_state() == "22023" && e.to_string().contains(option) && e.to_string().contains(hint)),
                 "expected a DSN error with migration guidance for {option}"
             );
         }

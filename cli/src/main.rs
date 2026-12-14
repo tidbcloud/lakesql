@@ -334,20 +334,9 @@ async fn run(args: Args) -> Result<()> {
     let mut session = match session::Session::try_new(dsn, settings, is_repl).await {
         Ok(session) => session,
         Err(err) => {
-            // Exit client if user login failed.
             if let Some(error) = err.downcast_ref::<lake_driver::Error>() {
-                match error {
-                    lake_driver::Error::Api(lake_client::Error::AuthFailure(_)) => {
-                        println!("Authenticate failed wrong password user {user}");
-                        return Ok(());
-                    }
-                    lake_driver::Error::Arrow(arrow::error::ArrowError::IpcError(ipc_err))
-                        if ipc_err.contains("Unauthenticated") =>
-                    {
-                        println!("Authenticate failed wrong password user {user}");
-                        return Ok(());
-                    }
-                    _ => {}
+                if error.sql_state().starts_with("28") {
+                    eprintln!("Authentication failed for user {user}");
                 }
             }
             return Err(err);

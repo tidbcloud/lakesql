@@ -17,7 +17,6 @@ lake-driver = { workspace = true, features = ["rustls"] }
 tokio-stream = { workspace = true }
 
 anyhow = "1.0"
-arrow = { workspace = true }
 async-recursion = "1.1.1"
 async-trait = "0.1"
 clap = { version = "4.5", features = ["derive", "env"] }

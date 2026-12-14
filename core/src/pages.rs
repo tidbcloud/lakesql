@@ -127,11 +127,43 @@ impl Pages {
         Ok(s)
     }
 
+    fn reported_id(&self) -> Option<&str> {
+        (!self.query_id.is_empty()).then_some(&self.query_id)
+    }
+
+    fn name_error(query_id: Option<&str>, mut error: Error) -> Error {
+        error.map_text(&|text| *text = crate::mask_secrets(text));
+        error.or_query_id(query_id)
+    }
+
+    fn query_error(&self, error: Error) -> Error {
+        Self::name_error(self.reported_id(), error)
+    }
+
     pub fn add_back(&mut self, page: Page) {
         self.first_page = Some(page);
     }
 
+    /// The ID of the query to report in errors, with Cloud credentials
+    /// redacted.
+    pub fn error_query_id(&self) -> Option<String> {
+        self.reported_id().map(crate::mask_secrets)
+    }
+
     pub async fn wait_for_schema(
+        self,
+        need_progress: bool,
+    ) -> Result<(Self, Schema, ResultFormatSettings)> {
+        // Errors decoding the first pages belong to this query too.
+        let query_id = self.reported_id().map(str::to_string);
+        self.wait_for_schema_inner(need_progress)
+            .await
+            // A later request failing to arrive does not make resubmitting
+            // the accepted statement safe.
+            .map_err(|error| Self::name_error(query_id.as_deref(), error.after_acceptance()))
+    }
+
+    async fn wait_for_schema_inner(
         mut self,
         need_progress: bool,
     ) -> Result<(Self, Schema, ResultFormatSettings)> {
@@ -149,11 +181,12 @@ impl Pages {
                     let arrow_schema = page.batches[0].schema().clone();
                     arrow_schema
                         .try_into()
-                        .map_err(|e| Error::Decode(format!("fail to decode arrow schema: {e}")))?
+                        .map_err(|e| Error::protocol(format!("fail to decode arrow schema: {e}")))?
                 } else {
                     let s = page.raw_schema.clone();
-                    s.try_into()
-                        .map_err(|e| Error::Decode(format!("fail to decode string schema: {e}")))?
+                    s.try_into().map_err(|e| {
+                        Error::protocol(format!("fail to decode string schema: {e}"))
+                    })?
                 };
                 let settings = ResultFormatSettings::try_from(&page.settings)?;
 
@@ -191,6 +224,19 @@ impl Stream for Pages {
     type Item = Result<Page>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // Every error of a later page belongs to this query, whose ID the
+        // first page validated.
+        match self.as_mut().poll_pages(cx) {
+            Poll::Ready(Some(Err(error))) => {
+                Poll::Ready(Some(Err(self.query_error(error.after_acceptance()))))
+            }
+            other => other,
+        }
+    }
+}
+
+impl Pages {
+    fn poll_pages(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Page>>> {
         if let Some(p) = mem::take(&mut self.first_page) {
             return Poll::Ready(Some(Ok(p)));
         };
@@ -204,7 +250,7 @@ impl Stream for Pages {
                         self.client.forget_owned_query(&self.query_id);
                     }
                     if resp.data.is_empty() && !self.need_progress {
-                        self.poll_next(cx)
+                        self.poll_pages(cx)
                     } else {
                         let now = Instant::now();
                         *self.last_access_time.lock() = now;
@@ -216,7 +262,7 @@ impl Stream for Pages {
                     self.next_uri = None;
                     self.client.unregister_query_for_heartbeat(&self.query_id);
                     self.client.release_owned_query(&self.query_id);
-                    Poll::Ready(Some(Err(e)))
+                    Poll::Ready(Some(Err(self.query_error(e.after_acceptance()))))
                 }
                 Poll::Pending => Poll::Pending,
             },
@@ -232,7 +278,7 @@ impl Stream for Pages {
                             .query_page_with_format(&query_id, &next_uri, &node_id, accept_arrow)
                             .await
                     }));
-                    self.poll_next(cx)
+                    self.poll_pages(cx)
                 }
                 None => Poll::Ready(None),
             },

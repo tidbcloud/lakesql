@@ -97,23 +97,8 @@ impl Session {
             let version = match conn.version().await {
                 Ok(version) => version,
                 Err(err) => {
-                    match err {
-                        lake_driver::Error::Api(lake_client::Error::AuthFailure(_)) => {
-                            return Err(err.into());
-                        }
-                        lake_driver::Error::Arrow(arrow::error::ArrowError::IpcError(
-                            ref ipc_err,
-                        )) if ipc_err.contains("Unauthenticated")
-                            || ipc_err.contains("Connection refused") =>
-                        {
-                            return Err(err.into());
-                        }
-                        lake_driver::Error::Api(lake_client::Error::Request(ref resp_err))
-                            if resp_err.contains("error sending request for url") =>
-                        {
-                            return Err(err.into());
-                        }
-                        _ => {}
+                    if matches!(err.sql_state().get(..2), Some("28" | "08")) {
+                        return Err(err.into());
                     }
                     "".to_string()
                 }

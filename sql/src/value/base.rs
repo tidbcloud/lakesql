@@ -19,6 +19,8 @@ use lake_client::schema::{DataType, DecimalDataType, DecimalSize, NumberDataType
 use lake_client::GeometryDataType;
 use std::borrow::Cow;
 
+use crate::error::DecodeError;
+
 // Thu 1970-01-01 is R.D. 719163
 pub(crate) const DAYS_FROM_CE: i32 = 719_163;
 pub(crate) const TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.6f";
@@ -61,9 +63,12 @@ impl GeoValue {
     pub fn from_string(s: String, typ: GeometryDataType) -> crate::error::Result<Self> {
         match typ {
             GeometryDataType::WKB | GeometryDataType::EWKB => {
-                Ok(GeoValue::Binary(hex::decode(&s).map_err(|_| {
-                    crate::error::Error::Parsing(format!("fail to unhex {:?} data: {}", typ, s))
-                })?))
+                // Only the result decoders call this, on data from the server.
+                let v = hex::decode(&s).map_err(|e| {
+                    DecodeError::new("geometry", s.clone())
+                        .with_message(format!("fail to unhex {typ:?} data: {e}"))
+                })?;
+                Ok(GeoValue::Binary(v))
             }
             _ => Ok(GeoValue::String(s)),
         }
@@ -72,8 +77,12 @@ impl GeoValue {
     pub fn from_binary(v: Vec<u8>, typ: GeometryDataType) -> crate::error::Result<Self> {
         match typ {
             GeometryDataType::WKB | GeometryDataType::EWKB => Ok(GeoValue::Binary(v)),
-            _ => Ok(GeoValue::String(String::from_utf8(v).map_err(|_| {
-                crate::error::Error::Parsing("fail to decode geometry data as utf-8".to_string())
+            _ => Ok(GeoValue::String(String::from_utf8(v).map_err(|e| {
+                DecodeError::new(
+                    "geometry",
+                    String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                )
+                .with_message(format!("fail to decode {typ:?} data as utf-8: {e}"))
             })?)),
         }
     }

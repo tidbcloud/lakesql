@@ -89,7 +89,7 @@ async fn early_kill_retries_only_while_registration_is_pending() {
         client.server_version = Some(Version::new(1, 2, 960));
         assert!(matches!(
             client.kill_query("unknown").await,
-            Err(Error::BadArgument(_))
+            Err(ref e) if e.sql_state() == "22023"
         ));
         let mut submission = QuerySubmission::new(&client, "pending".into());
         submission.begin_attempt();
@@ -107,6 +107,7 @@ async fn early_kill_retries_only_while_registration_is_pending() {
             let mut body = query_reply(Some("/v1/query/pending/page/0"), json!([]));
             body["id"] = json!("pending");
             let response = HttpResponseData {
+                attempts: 1,
                 status: StatusCode::OK,
                 headers: HeaderMap::new(),
                 body: Bytes::from(body.to_string()),
@@ -161,6 +162,7 @@ async fn corrupt_arrow_batch_keeps_the_server_id_owned() {
     }
     bytes.truncate(bytes.len() - 100);
     let response = HttpResponseData {
+        attempts: 1,
         status: StatusCode::OK,
         headers: HeaderMap::from_iter([(
             CONTENT_TYPE,
@@ -173,7 +175,9 @@ async fn corrupt_arrow_batch_keeps_the_server_id_owned() {
     submission.begin_attempt();
     let result = client.handle_page(response, Some("client-id")).await;
     drop(submission);
-    assert!(matches!(result, Err(Error::Decode(e)) if e.contains("arrow batch")));
+    assert!(
+        matches!(result, Err(e) if e.sql_state() == "08P01" && e.to_string().contains("arrow batch"))
+    );
     assert_eq!(client.last_query_id().as_deref(), Some("q1"));
     let owned = client.owned_queries.lock();
     assert_eq!(owned.is_reading("q1"), Some(false));
