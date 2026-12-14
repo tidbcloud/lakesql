@@ -679,7 +679,8 @@ async fn completing_one_query_does_not_unregister_another() {
 
 #[tokio::test]
 async fn page_errors_unregister_before_none_or_drop() {
-    for failure in ["http", "decode", "query"] {
+    const CANARY: &str = "page-canary";
+    for failure in ["http", "decode", "query", "gateway"] {
         let server = MockServer::new(move |request| {
             if request.method == "POST" {
                 return MockReply::json(query_reply(Some("/v1/query/q1/page/0"), json!([["1"]])));
@@ -693,17 +694,37 @@ async fn page_errors_unregister_before_none_or_drop() {
                 "decode" => MockReply::json(json!({"invalid":"response"})),
                 "query" => {
                     let mut body = query_reply(None, json!([]));
-                    body["error"] = json!({"code":5100,"message":"query failed"});
+                    body["error"] =
+                        json!({"code":5100,"message":format!("query failed: password='{CANARY}'")});
                     MockReply::json(body)
                 }
+                "gateway" => MockReply {
+                    status: 503,
+                    ..MockReply::json(
+                        json!({"error":{"kind":"NoAvailableInstance","message":"busy"}}),
+                    )
+                },
                 _ => unreachable!(),
             }
         })
         .await;
         let client = client(&server).await;
         let mut pages = tracked_pages(&client, false).await;
-        assert!(pages.next().await.unwrap().is_err());
+        let error = pages.next().await.unwrap().err().expect("page must fail");
+        assert_eq!(error.query_id(), Some("q1"));
+        assert_eq!(error.attempts(), 1);
+        if failure == "gateway" {
+            assert_eq!(error.sql_state(), "08007", "{error}");
+        }
+        if failure == "query" {
+            assert_eq!(error.code(), Some(5100));
+            let message = error.to_string();
+            assert!(message.contains("password='<redacted>'"));
+            assert!(!message.contains(CANARY));
+            assert!(!format!("{error:?}").contains(CANARY));
+        }
         assert!(client.queries_need_heartbeat.lock().is_empty());
+        assert_eq!(client.owned_queries.lock().is_reading("q1"), Some(false));
         client.try_heartbeat().await.unwrap();
         assert!(pages.next().await.is_none());
         drop(pages);

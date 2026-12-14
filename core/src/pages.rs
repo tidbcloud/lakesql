@@ -132,8 +132,9 @@ impl Pages {
     }
 
     fn name_error(query_id: Option<&str>, mut error: Error) -> Error {
+        error = error.or_query_id(query_id);
         error.map_text(&|text| *text = crate::mask_secrets(text));
-        error.or_query_id(query_id)
+        error
     }
 
     fn query_error(&self, error: Error) -> Error {
@@ -262,7 +263,7 @@ impl Pages {
                     self.next_uri = None;
                     self.client.unregister_query_for_heartbeat(&self.query_id);
                     self.client.release_owned_query(&self.query_id);
-                    Poll::Ready(Some(Err(self.query_error(e.after_acceptance()))))
+                    Poll::Ready(Some(Err(e)))
                 }
                 Poll::Pending => Poll::Pending,
             },

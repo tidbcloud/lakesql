@@ -885,6 +885,7 @@ impl APIClient {
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
         self.query_page_with_format(query_id, next_uri, node_id, self.accepts_arrow())
             .await
+            .map_err(|e| e.or_query_id(Some(query_id)).after_acceptance())
     }
 
     pub(crate) async fn query_page_with_format(
@@ -894,14 +895,10 @@ impl APIClient {
         node_id: &Option<String>,
         accept_arrow: bool,
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
-        let result = async {
-            let response = self
-                .send_page_request(query_id, next_uri, node_id, accept_arrow)
-                .await?;
-            self.handle_page(response, None).await
-        }
-        .await;
-        result.map_err(|e| e.or_query_id(Some(query_id)).after_acceptance())
+        let response = self
+            .send_page_request(query_id, next_uri, node_id, accept_arrow)
+            .await?;
+        self.handle_page(response, None).await
     }
 
     async fn send_page_request(
