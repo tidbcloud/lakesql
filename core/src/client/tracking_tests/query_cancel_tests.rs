@@ -165,7 +165,13 @@ async fn detached_kill_status_preserves_definitive_errors_but_not_connect_state(
 #[tokio::test]
 async fn early_kill_retries_only_while_registration_is_pending() {
     const MISSING: &str = "Query ID pending not found on node other";
-    for case in ["registered", "unrelated 404", "deadline"] {
+    for case in [
+        "registered",
+        "unrelated 404",
+        "deadline",
+        "permission after 404",
+    ] {
+        let sent = std::sync::atomic::AtomicUsize::new(0);
         let seen = Arc::new(Notify::new());
         let gate = Arc::new(Notify::new());
         let server = MockServer::new({
@@ -188,6 +194,18 @@ async fn early_kill_retries_only_while_registration_is_pending() {
                     }
                     ("unrelated 404", None) => not_found("Unrelated 404"),
                     ("deadline", None) => not_found(MISSING),
+                    ("permission after 404", None) => {
+                        if sent.fetch_add(1, Ordering::Relaxed) == 0 {
+                            not_found(MISSING)
+                        } else {
+                            MockReply {
+                                status: 403,
+                                ..MockReply::json(
+                                    json!({"error":{"message":"denied","sql_state":"42501"}}),
+                                )
+                            }
+                        }
+                    }
                     _ => panic!("unexpected sticky node: {node:?}"),
                 }
             }
@@ -236,14 +254,24 @@ async fn early_kill_retries_only_while_registration_is_pending() {
                 .wait_for(client.kill_query("pending"))
                 .await
                 .unwrap_err();
-            assert_eq!(error.status_code(), Some(StatusCode::NOT_FOUND));
-            if case == "deadline" {
-                assert!(error.to_string().contains(MISSING));
-                assert!(started.elapsed() >= Duration::from_secs(2));
-                assert!(server.requests.lock().len() > 1);
+            assert_eq!(error.query_id(), Some("pending"));
+            if case == "permission after 404" {
+                assert_eq!(error.sql_state(), "42501");
+                assert_eq!(error.attempts(), 2);
+                server.assert_native_requests(2);
             } else {
-                assert!(error.to_string().contains("Unrelated 404"));
-                server.assert_native_requests(1);
+                assert_eq!(error.status_code(), Some(StatusCode::NOT_FOUND));
+                if case == "deadline" {
+                    assert!(error.to_string().contains(MISSING));
+                    assert!(started.elapsed() >= Duration::from_secs(2));
+                    let sent = server.requests.lock().len();
+                    assert!(sent > 1);
+                    assert_eq!(error.attempts() as usize, sent);
+                } else {
+                    assert!(error.to_string().contains("Unrelated 404"));
+                    assert_eq!(error.attempts(), 1);
+                    server.assert_native_requests(1);
+                }
             }
         }
     }

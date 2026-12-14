@@ -52,14 +52,17 @@ impl APIClient {
         };
         let deadline = tokio::time::Instant::now() + self.kill_registration_wait();
         let mut delay = Duration::from_millis(50);
+        let mut earlier_attempts = 0;
         loop {
             let result = self
                 .end_query(query_id, true, target.node_id.as_deref())
-                .await;
+                .await
+                .map_err(|error| error.add_attempts(earlier_attempts));
             let error = match result {
                 Err(e) if target.retry_not_found && is_query_not_found(&e, query_id) => e,
                 result => return result,
             };
+            earlier_attempts = error.attempts();
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(error);

@@ -354,6 +354,12 @@ impl Error {
         self
     }
 
+    /// Include earlier sends of the same request in its total.
+    pub(crate) fn add_attempts(mut self, earlier: u32) -> Self {
+        self.0.attempts = self.0.attempts.saturating_add(earlier);
+        self
+    }
+
     /// Mark that the request may have taken effect although it failed.
     pub(crate) fn with_unknown_outcome(mut self, reason: &'static str) -> Self {
         self.0.maybe_sent = true;
