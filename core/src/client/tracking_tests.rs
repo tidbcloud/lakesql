@@ -37,6 +37,7 @@ struct MockReply {
     status: u16,
     body: String,
     truncated: bool,
+    gateway: bool,
     gate: Option<Arc<Notify>>,
 }
 
@@ -46,6 +47,7 @@ impl MockReply {
             status: 200,
             body: body.to_string(),
             truncated: false,
+            gateway: false,
             gate: None,
         }
     }
@@ -185,10 +187,15 @@ async fn handle_connection(
             "HTTP/1.1 {} Mock\r\n",
             "Content-Length: {}\r\n",
             "Content-Type: application/json\r\n",
-            "Connection: close\r\n\r\n{}"
+            "Connection: close\r\n{}\r\n{}"
         ),
         reply.status,
         reply.body.len() + usize::from(reply.truncated),
+        if reply.gateway {
+            "X-Databend-Query-Source: gateway\r\n"
+        } else {
+            ""
+        },
         reply.body,
     );
     // Dropping Pages can deliberately close a pending connection.
@@ -285,6 +292,92 @@ impl MockServer {
         for request in requests.iter() {
             assert_eq!(request.headers["authorization"], "Basic cm9vdDo=");
         }
+    }
+}
+
+#[tokio::test]
+async fn gateway_query_503_retries_only_an_unforwarded_submission() {
+    for gateway in [false, true] {
+        for (kind, state, attempts) in [
+            (Some("RequestInterrupted"), "08007", 1),
+            (Some("NoAvailableInstance"), "08001", 3),
+            // A header alone identifies the Gateway but does not prove it
+            // refrained from forwarding. Preserve legacy plain 503 retries.
+            (None, "58000", if gateway { 1 } else { 3 }),
+        ] {
+            let server = MockServer::new(move |request| {
+                assert_eq!(
+                    (request.method.as_str(), request.path.as_str()),
+                    ("POST", "/v1/query")
+                );
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["sql"], "INSERT INTO t VALUES (1)");
+                let body = match kind {
+                    Some(kind) => {
+                        json!({"error": {"kind":kind,"message":"unavailable"}}).to_string()
+                    }
+                    None => "service unavailable".into(),
+                };
+                MockReply {
+                    status: 503,
+                    body,
+                    gateway,
+                    ..MockReply::json(Value::Null)
+                }
+            })
+            .await;
+            let mut client = Arc::try_unwrap(client(&server).await).ok().unwrap();
+            client.retry_count = 3;
+            client.retry_delay_secs = 0;
+            let error = server
+                .wait_for(Arc::new(client).query_all("INSERT INTO t VALUES (1)", None))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.sql_state(),
+                state,
+                "{kind:?}, gateway={gateway}: {error}"
+            );
+            assert_eq!(error.attempts(), attempts as u32);
+            server.assert_native_requests(attempts);
+        }
+    }
+}
+
+#[tokio::test]
+async fn gateway_login_errors_keep_origin_without_response_text() {
+    const SECRET: &str = "do-not-expose-auth-response";
+    for (status, gateway, kind, code, state) in [
+        (503, false, Some("NoAvailableInstance"), 503, "08001"),
+        (200, false, Some("WarehouseNotFound"), 1004, "42704"),
+        (404, true, Some("WarehouseNotFound"), 404, "42704"),
+        (400, true, None, 1004, "XX000"),
+        (401, false, None, 3900, "28000"),
+    ] {
+        let server = MockServer::new(move |request| {
+            assert_eq!(request.path, "/v1/session/login?disable_session_token=true");
+            let mut error = json!({"code": code, "message": SECRET, "detail": SECRET});
+            if let Some(kind) = kind {
+                error["kind"] = json!(kind);
+            }
+            MockReply {
+                status,
+                gateway,
+                ..MockReply::json(json!({"error":error}))
+            }
+        })
+        .await;
+        let mut client = Arc::try_unwrap(client(&server).await).ok().unwrap();
+        let error = server.wait_for(client.login()).await.unwrap_err();
+        assert_eq!(error.sql_state(), state, "{error}");
+        if gateway || kind.is_some() {
+            assert_eq!(error.code(), None, "{error}");
+        }
+        assert!(matches!(error.request_kind(), Some(RequestKind::Login)));
+        assert!(!error.to_string().contains(SECRET));
+        assert!(!format!("{error:?}").contains(SECRET));
+        server.assert_native_requests(1);
     }
 }
 

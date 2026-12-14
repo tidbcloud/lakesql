@@ -39,6 +39,13 @@ impl APIClient {
                 "query ID must be nonempty and contain no control characters".into(),
             ));
         }
+        self.kill_query_inner(query_id).await.map_err(|e| {
+            e.with_request_kind(RequestKind::QueryKill)
+                .with_query_id(query_id)
+        })
+    }
+
+    async fn kill_query_inner(&self, query_id: &str) -> Result<()> {
         let target = self.owned_queries.lock().kill_target(query_id);
         let Some(mut target) = target else {
             return self.kill_query_by_sql(query_id).await;
@@ -89,10 +96,7 @@ impl APIClient {
             "KILL QUERY '{}'",
             query_id.replace('\\', "\\\\").replace('\'', "''")
         );
-        self.exec_detached_kill(&sql).await.map_err(|e| {
-            e.with_request_kind(RequestKind::QueryKill)
-                .with_query_id(query_id)
-        })
+        self.exec_detached_kill(&sql).await
     }
 
     /// Use the regular HTTP session cookie and configured credentials. Only the
@@ -120,26 +124,13 @@ impl APIClient {
         let response = self
             .query_request_helper(request, false, RequestKind::QueryKill, None)
             .await?;
-        let mut resp: QueryResponse;
-        let mut response = response;
+        let (mut resp, mut attempts) = Self::decode_detached_query_page(response)?;
         loop {
-            resp = Self::decode_detached_page(&response)?;
-            if let Some(error) = resp.error {
-                return Err(Self::request_error(
-                    Error::new(ErrorKind::QueryFailed(
-                        error.with_origin(response.is_from_gateway()),
-                    )),
-                    RequestKind::QueryKill,
-                    None,
-                    response.attempts,
-                ));
-            }
             let Some(next_uri) = resp.next_uri else {
-                return detached_outcome(&resp.state)
-                    .map_err(|e| e.with_attempts(response.attempts));
+                return detached_outcome(&resp.state).map_err(|e| e.with_attempts(attempts));
             };
             if resp.final_uri.as_deref() == Some(&next_uri) {
-                detached_outcome(&resp.state).map_err(|e| e.with_attempts(response.attempts))?;
+                detached_outcome(&resp.state).map_err(|e| e.with_attempts(attempts))?;
             } else if resp.stats_uri.as_deref() == Some(&next_uri) {
                 // The state-only URI has no result page envelope.
                 tokio::time::timeout(
@@ -147,11 +138,17 @@ impl APIClient {
                     self.wait_for_detached_query(&resp.id, &next_uri, &resp.node_id),
                 )
                 .await
-                .map_err(|_| Error::protocol("timed out waiting for KILL QUERY status".into()))??;
+                .map_err(|elapsed| {
+                    Error::from(std::io::Error::from(elapsed))
+                        .with_unknown_outcome("timed out waiting for KILL QUERY status")
+                })?
+                .map_err(Error::after_acceptance)?;
             } else {
-                response = self
+                (resp, attempts) = self
                     .send_page_request(&resp.id, &next_uri, &resp.node_id, false)
-                    .await?;
+                    .await
+                    .and_then(Self::decode_detached_query_page)
+                    .map_err(Error::after_acceptance)?;
                 continue;
             }
             // The final response is cleanup only; the execution outcome above
@@ -176,21 +173,32 @@ impl APIClient {
                 .await?;
             let status: DetachedQueryState = Self::decode_detached_page(&response)?;
             if let Some(error) = status.error {
-                return Err(Self::request_error(
-                    Error::new(ErrorKind::QueryFailed(
-                        error.with_origin(response.is_from_gateway()),
-                    )),
-                    RequestKind::QueryKill,
-                    None,
-                    response.attempts,
-                ));
+                return Err(Self::detached_query_error(error, &response));
             }
             match status.state.as_str() {
                 "Running" | "Starting" => sleep(delay).await,
-                _ => return detached_outcome(&status.state),
+                _ => {
+                    return detached_outcome(&status.state)
+                        .map_err(|e| e.with_attempts(response.attempts))
+                }
             }
             delay = (delay * 2).min(Duration::from_secs(1));
         }
+    }
+
+    fn decode_detached_query_page(response: HttpResponseData) -> Result<(QueryResponse, u32)> {
+        let page: QueryResponse = Self::decode_detached_page(&response)?;
+        if let Some(error) = page.error {
+            return Err(Self::detached_query_error(error, &response));
+        }
+        Ok((page, response.attempts))
+    }
+
+    fn detached_query_error(error: ErrorCode, response: &HttpResponseData) -> Error {
+        Error::new(ErrorKind::QueryFailed(
+            error.with_origin(response.is_from_gateway()),
+        ))
+        .with_attempts(response.attempts)
     }
 
     fn decode_detached_page<T: for<'a> Deserialize<'a>>(response: &HttpResponseData) -> Result<T> {

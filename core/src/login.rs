@@ -54,12 +54,19 @@ enum LoginResponse {
     Err { error: ErrorCode },
 }
 
-pub(crate) fn decode_login_version(status: StatusCode, body: &[u8]) -> Result<Version> {
+pub(crate) fn decode_login_version(
+    status: StatusCode,
+    body: &[u8],
+    from_gateway: bool,
+) -> Result<Version> {
     // A server may still send credentials or echo sensitive values in an error.
     // Keep the HTTP status, server error code, and decode location, not the text.
     if status != StatusCode::OK {
         let error = match serde_json::from_slice::<ResponseWithErrorCode>(body) {
-            Ok(resp) => Error::http_status_with_error(status, sanitized_auth_error(resp.error)),
+            Ok(resp) => Error::http_status_with_error(
+                status,
+                sanitized_auth_error(resp.error.with_origin(from_gateway)),
+            ),
             Err(_) => {
                 Error::http_status_message(status, "authentication response body omitted".into())
             }
@@ -81,7 +88,7 @@ pub(crate) fn decode_login_version(status: StatusCode, body: &[u8]) -> Result<Ve
                 .with_request_kind(RequestKind::Login)
         }),
         LoginResponse::Err { error } => Err(Error::new(ErrorKind::QueryFailed(
-            sanitized_auth_error(error),
+            sanitized_auth_error(error.with_origin(from_gateway)),
         ))
         .with_request_kind(RequestKind::Login)),
     }

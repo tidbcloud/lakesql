@@ -119,6 +119,16 @@ impl HttpResponseData {
     fn status_error(&self) -> Error {
         Error::http_status_from(self.status, &self.body, self.is_from_gateway())
     }
+
+    fn can_retry_503(&self) -> bool {
+        let error = self.status_error();
+        // The body can identify gateway errors even if a proxy drops the header.
+        let gateway = self.is_from_gateway()
+            || error
+                .server_error()
+                .is_some_and(|ec| ec.origin == crate::error_code::ErrorOrigin::Gateway);
+        !gateway || error.is_not_forwarded()
+    }
 }
 
 #[derive(Default)]
@@ -884,12 +894,14 @@ impl APIClient {
         node_id: &Option<String>,
         accept_arrow: bool,
     ) -> Result<(QueryResponse, Vec<RecordBatch>)> {
-        let response = self
-            .send_page_request(query_id, next_uri, node_id, accept_arrow)
-            .await?;
-        self.handle_page(response, None)
-            .await
-            .map_err(|e| e.or_query_id(Some(query_id)).after_acceptance())
+        let result = async {
+            let response = self
+                .send_page_request(query_id, next_uri, node_id, accept_arrow)
+                .await?;
+            self.handle_page(response, None).await
+        }
+        .await;
+        result.map_err(|e| e.or_query_id(Some(query_id)).after_acceptance())
     }
 
     async fn send_page_request(
@@ -1220,8 +1232,9 @@ impl APIClient {
         let response = self
             .query_request_helper(request, true, RequestKind::Login, None)
             .await?;
-        let server_version = decode_login_version(response.status, &response.body)
-            .map_err(|e| Self::request_error(e, RequestKind::Login, None, response.attempts))?;
+        let server_version =
+            decode_login_version(response.status, &response.body, response.is_from_gateway())
+                .map_err(|e| Self::request_error(e, RequestKind::Login, None, response.attempts))?;
         if let Some(session_id) = response
             .headers
             .get(HEADER_SESSION_ID)
@@ -1440,22 +1453,18 @@ impl APIClient {
                 }
             };
 
-            let gateway = headers
-                .get("x-databend-query-source")
-                .is_some_and(|v| v == "gateway");
-            let retry_503 = retry_if_503
+            let response = HttpResponseData {
+                status,
+                headers,
+                body,
+                attempts: retries + 1,
+            };
+            if retry_if_503
                 && allow_replay
                 && status == StatusCode::SERVICE_UNAVAILABLE
-                && (!gateway || Error::http_status_from(status, &body, gateway).is_not_forwarded());
-            if retry_503 {
-                if retries >= max_retries.saturating_sub(1) {
-                    return Ok(HttpResponseData {
-                        status,
-                        headers,
-                        body,
-                        attempts: retries + 1,
-                    });
-                }
+                && retries < max_retries.saturating_sub(1)
+                && response.can_retry_503()
+            {
                 retries += 1;
                 warn!(
                     "retry {}/{} for {} due to: service unavailable (503), server may be starting, retrying after {} seconds",
@@ -1493,12 +1502,7 @@ impl APIClient {
                 continue;
             }
 
-            return Ok(HttpResponseData {
-                status,
-                headers,
-                body,
-                attempts: retries + 1,
-            });
+            return Ok(response);
         }
     }
 
