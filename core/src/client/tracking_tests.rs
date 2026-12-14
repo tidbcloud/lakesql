@@ -345,6 +345,125 @@ async fn gateway_query_503_retries_only_an_unforwarded_submission() {
     }
 }
 
+fn unforwarded_reply() -> MockReply {
+    MockReply {
+        status: 503,
+        ..MockReply::json(json!({"error":{"kind":"NoAvailableInstance","message":"busy"}}))
+    }
+}
+
+#[tokio::test]
+async fn final_gateway_rejection_cannot_clear_an_ambiguous_submission() {
+    use std::sync::atomic::AtomicUsize;
+
+    for (first, state) in [
+        ("timeout", "08007"),
+        ("plain_503", "08007"),
+        ("unforwarded", "08001"),
+    ] {
+        let requests = AtomicUsize::new(0);
+        let server = MockServer::new(move |request| {
+            assert_eq!(
+                (request.method.as_str(), request.path.as_str()),
+                ("POST", "/v1/query")
+            );
+            if requests.fetch_add(1, Ordering::Relaxed) == 0 {
+                match first {
+                    "timeout" => {
+                        return MockReply {
+                            gate: Some(Arc::new(Notify::new())),
+                            ..MockReply::json(Value::Null)
+                        }
+                    }
+                    "plain_503" => {
+                        return MockReply {
+                            status: 503,
+                            body: "unavailable".into(),
+                            ..MockReply::json(Value::Null)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            unforwarded_reply()
+        })
+        .await;
+        let mut client = Arc::try_unwrap(client(&server).await).ok().unwrap();
+        client.retry_count = 2;
+        client.retry_delay_secs = 0;
+        client.page_request_timeout = Duration::from_millis(500);
+        client.set_last_query_id(Some("previous-id".into()));
+        let client = Arc::new(client);
+        let error = server
+            .wait_for(client.query_all("INSERT INTO t VALUES (1)", None))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.sql_state(), state, "{first}: {error}");
+        assert_eq!(error.attempts(), 2);
+        server.assert_native_requests(2);
+        let requests = server.requests.lock();
+        let id = &requests[0].headers["x-databend-query-id"];
+        assert_eq!(id, &requests[1].headers["x-databend-query-id"]);
+        assert_eq!(error.query_id(), Some(id.as_str()));
+        let last_id = if state == "08007" {
+            id.as_str()
+        } else {
+            "previous-id"
+        };
+        assert_eq!(client.last_query_id().as_deref(), Some(last_id));
+    }
+}
+
+#[tokio::test]
+async fn connect_failure_then_gateway_rejection_is_safe_to_retry() {
+    use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+
+    struct FailFirstLookup {
+        addr: std::net::SocketAddr,
+        fail: AtomicBool,
+    }
+    impl Resolve for FailFirstLookup {
+        fn resolve(&self, _: Name) -> Resolving {
+            let fail = self.fail.swap(false, Ordering::Relaxed);
+            let addr = self.addr;
+            Box::pin(async move {
+                if fail {
+                    Err(io::Error::other("fixture DNS lookup failed").into())
+                } else {
+                    Ok(Box::new(std::iter::once(addr)) as Addrs)
+                }
+            })
+        }
+    }
+
+    let server = MockServer::new(|_| unforwarded_reply()).await;
+    let mut client = Arc::try_unwrap(client(&server).await).ok().unwrap();
+    let addr = server.url.socket_addrs(|| None).unwrap()[0];
+    client.endpoint = Url::parse(&format!("http://lake-retry.test:{}/", addr.port())).unwrap();
+    // Fail before establishing any connection on the first attempt.
+    let resolver = Arc::new(FailFirstLookup {
+        addr,
+        fail: AtomicBool::new(true),
+    });
+    client.cli = HttpClient::builder()
+        .no_proxy()
+        .dns_resolver(resolver)
+        .build()
+        .unwrap();
+    client.retry_count = 2;
+    client.retry_delay_secs = 0;
+    let client = Arc::new(client);
+    let error = server
+        .wait_for(client.query_all("INSERT INTO t VALUES (1)", None))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.sql_state(), "08001", "{error}");
+    assert_eq!(error.attempts(), 2);
+    server.assert_native_requests(1);
+}
+
 #[tokio::test]
 async fn gateway_login_errors_keep_origin_without_response_text() {
     const SECRET: &str = "do-not-expose-auth-response";

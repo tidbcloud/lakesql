@@ -218,6 +218,7 @@ async fn early_kill_retries_only_while_registration_is_pending() {
             body["id"] = json!("pending");
             let response = HttpResponseData {
                 attempts: 1,
+                prior_attempt_maybe_sent: false,
                 status: StatusCode::OK,
                 headers: HeaderMap::new(),
                 body: Bytes::from(body.to_string()),
@@ -273,6 +274,7 @@ async fn corrupt_arrow_batch_keeps_the_server_id_owned() {
     bytes.truncate(bytes.len() - 100);
     let response = HttpResponseData {
         attempts: 1,
+        prior_attempt_maybe_sent: false,
         status: StatusCode::OK,
         headers: HeaderMap::from_iter([(
             CONTENT_TYPE,

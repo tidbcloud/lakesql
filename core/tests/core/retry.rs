@@ -417,32 +417,46 @@ async fn query_id_rolls_back_when_no_attempt_was_sent() {
 }
 
 #[tokio::test]
-async fn query_id_survives_connect_failure_after_a_503() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let request = read_request(&mut stream).await.unwrap();
-        drop(listener); // The retry cannot connect after this response.
-        write_response(
-            &mut stream,
-            503,
-            "text/plain",
-            "unavailable",
-            Duration::ZERO,
-        )
-        .await
-        .unwrap();
-        request.query_id.unwrap()
-    });
-    let client = APIClient::new(&build_dsn(port, 2, "presign=off"), None)
-        .await
-        .unwrap();
-    client.set_last_query_id(Some("previous-id".to_owned()));
-    let error = client.query_all("select 42", None).await.err().unwrap();
-    assert_eq!(error.attempts(), 2);
-    assert_eq!(error.sql_state(), "08007");
-    assert_eq!(client.last_query_id(), Some(server.await.unwrap()));
+async fn connect_failure_after_503_preserves_only_ambiguous_attempts() {
+    for (content_type, body, expected) in [
+        ("text/plain", "unavailable", "08007"),
+        (
+            "application/json",
+            r#"{"error":{"kind":"NoAvailableInstance","message":"busy"}}"#,
+            "08001",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await.unwrap();
+            drop(listener); // The retry cannot connect after this response.
+            write_response(&mut stream, 503, content_type, body, Duration::ZERO)
+                .await
+                .unwrap();
+            request.query_id.unwrap()
+        });
+        let client = APIClient::new(&build_dsn(port, 2, "presign=off"), None)
+            .await
+            .unwrap();
+        client.set_last_query_id(Some("previous-id".to_owned()));
+        let error = client
+            .query_all("INSERT INTO t VALUES (1)", None)
+            .await
+            .err()
+            .unwrap();
+        let sent_id = server.await.unwrap();
+        assert_eq!(error.attempts(), 2);
+        assert_eq!(error.sql_state(), expected, "{error}");
+        assert_eq!(error.query_id(), Some(sent_id.as_str()));
+        let last_id = if expected == "08007" {
+            sent_id.as_str()
+        } else {
+            "previous-id"
+        };
+        assert_eq!(client.last_query_id().as_deref(), Some(last_id));
+    }
 }
 
 #[tokio::test]

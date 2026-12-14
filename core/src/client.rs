@@ -107,6 +107,7 @@ struct HttpResponseData {
     headers: HeaderMap,
     body: Bytes,
     attempts: u32,
+    prior_attempt_maybe_sent: bool,
 }
 
 impl HttpResponseData {
@@ -120,8 +121,7 @@ impl HttpResponseData {
         Error::http_status_from(self.status, &self.body, self.is_from_gateway())
     }
 
-    fn can_retry_503(&self) -> bool {
-        let error = self.status_error();
+    fn can_retry_503(&self, error: &Error) -> bool {
         // The body can identify gateway errors even if a proxy drops the header.
         let gateway = self.is_from_gateway()
             || error
@@ -786,6 +786,11 @@ impl APIClient {
             RequestKind::QueryPage
         };
         let error = |e: Error, id: Option<&str>| {
+            let e = if is_first && response.prior_attempt_maybe_sent && e.is_connect_failed() {
+                e.with_unknown_outcome("an earlier attempt may have executed the statement")
+            } else {
+                e
+            };
             Self::request_error(e, kind.clone(), id.or(submitted_id), response.attempts)
         };
         if response.status != StatusCode::OK {
@@ -1364,6 +1369,7 @@ impl APIClient {
             let req = clone_request(&request).map_err(|e| {
                 Self::request_error(e, request_kind.clone(), query_id.as_deref(), retries)
             })?;
+            let sent_before = maybe_sent;
             let previously_may_have_reached_server = submission
                 .as_deref_mut()
                 .map(QuerySubmission::begin_attempt)
@@ -1455,12 +1461,26 @@ impl APIClient {
                 headers,
                 body,
                 attempts: retries + 1,
+                prior_attempt_maybe_sent: sent_before,
             };
+            let error_503 =
+                (status == StatusCode::SERVICE_UNAVAILABLE).then(|| response.status_error());
+            // A rejection before execution rules out only the current attempt.
+            // Keep any uncertainty from an earlier attempt, including a plain 503.
+            if status == StatusCode::UNAUTHORIZED
+                || error_503.as_ref().is_some_and(Error::is_not_forwarded)
+            {
+                maybe_sent = sent_before;
+                if let Some(state) = submission.as_mut() {
+                    state.attempt_not_sent(previously_may_have_reached_server);
+                }
+            }
             if retry_if_503
                 && allow_replay
-                && status == StatusCode::SERVICE_UNAVAILABLE
                 && retries < max_retries.saturating_sub(1)
-                && response.can_retry_503()
+                && error_503
+                    .as_ref()
+                    .is_some_and(|e| response.can_retry_503(e))
             {
                 retries += 1;
                 warn!(
