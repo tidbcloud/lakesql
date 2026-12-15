@@ -167,7 +167,10 @@ declaration order. For nullable fields such as `Option<String>`, `None` is
 written as SQL `NULL`. `insert.write()` rejects rows containing `NaN` or
 infinity before buffering them. Rows are written when `insert.end()` is
 awaited. The table name passed to `insert` may be qualified (`db.table`) or
-quoted, but must be a table name only; anything else is rejected.
+quoted, but must be a table name only; anything else is rejected. The driver
+uses the Databend PostgreSQL dialect for local validation. With `databend-common-ast`
+0.2.5, use double quotes for names containing a backtick (e.g. `` "has`tick" ``)
+if the server dialect supports them; doubled backticks are not yet recognized.
 
 `?fields` is expanded only where it appears as a placeholder, not inside
 string literals, quoted names or comments. Values bound to `query_as`
@@ -254,8 +257,9 @@ hand, implement `FromRow::from_row` and `FromRow::query_field_names`, or
 | `DOUBLE`    | `f64`                   |
 | `DECIMAL`   | `String`                |
 | `DATE`      | `chrono::NaiveDate`     |
-| `TIMESTAMP` | `chrono::NaiveDateTime`, `chrono::DateTime<chrono_tz::Tz>` |
-| `TIMESTAMP_TZ` | `chrono::DateTime<chrono::FixedOffset>` |
+| `TIMESTAMP` | `chrono::NaiveDateTime`, `chrono::DateTime<chrono_tz::Tz>`, `chrono::DateTime<chrono::Utc>` |
+| `TIMESTAMP_TZ` | `chrono::DateTime<chrono::FixedOffset>`, `chrono::DateTime<chrono::Utc>` |
+| `TIMESTAMP_NTZ` | `chrono::NaiveDateTime` |
 | `VARCHAR`   | `String`                |
 | `BINARY`    | `Vec<u8>`               |
 
@@ -263,8 +267,18 @@ hand, implement `FromRow::from_row` and `FromRow::query_field_names`, or
 
 `Value::Timestamp` holds a `chrono::DateTime<chrono_tz::Tz>` in the session
 zone. `Value::TimestampTz` holds a `chrono::DateTime<chrono::FixedOffset>`
-with the server's offset. Conversion to `chrono::NaiveDateTime` returns UTC.
-The `zoned_to_chrono_*` helpers are no longer needed.
+with the server's offset. Reading `TIMESTAMP` as `chrono::NaiveDateTime` now
+returns the session's wall-clock time, not UTC. For the previous behavior,
+read `chrono::DateTime<chrono::Utc>` and call `.naive_utc()`. Both `TIMESTAMP`
+and `TIMESTAMP_TZ` can be read as `DateTime<Utc>`.
+
+For both `.bind()` and `ToRow`, `NaiveDate` binds as a date, `NaiveDateTime`
+as wall-clock text without an offset (`Value::TimestampNtz`), and `DateTime`
+with `Utc`, `chrono_tz::Tz` or `FixedOffset` as text with the numeric offset.
+The server casts the text to the destination type. Use `TIMESTAMP_NTZ` to
+round-trip a wall clock independently of the session timezone. For `TIMESTAMP`,
+a naive input is interpreted in the session timezone; bind an aware value to
+identify an instant unambiguously. Strings are passed through unchanged.
 
 The driver preserves microseconds at the SQL bounds in text and Arrow results.
 A valid UTC instant can display in local year 10000. Python `datetime` cannot
@@ -302,6 +316,21 @@ println!("{:?}", value);
 ## Migration from Old API
 
 If you're upgrading from an older version, here's how to migrate:
+
+| Removed Rust API | Replacement |
+| --- | --- |
+| `#[derive(TryFromRow)]` | `#[derive(FromRow)]`; keep using `row.try_into()` |
+| `#[derive(serde_bend)]` and `RowORM` | `FromRow` for reads, `ToRow` for writes, or both |
+| `#[serde_bend(rename = "...")]` | `#[row(rename = "...")]` |
+| `skip_deserializing` / `skip_serializing` | `#[row(skip_read)]` / `#[row(skip_write)]` |
+| `conn.query(sql).cursor_as::<T>()` | `conn.query_as::<T>(sql)` |
+| `QueryCursor::next()` | `QueryCursor::fetch()` |
+| `T::field_names()` | `<T as FromRow>::query_field_names()` or `<T as ToRow>::insert_field_names()` |
+| `Row::from_vec(schema, values)` | `Row::new(schema, values)` |
+
+`FromRow` ignores extra trailing columns. Skipped fields take no column;
+when migrating a manual projection, remove any skipped columns before later
+read fields, or use `SELECT ?fields`.
 
 ```rust
 // Old API
