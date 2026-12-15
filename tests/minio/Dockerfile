@@ -1,5 +1,8 @@
 FROM golang:1.25-alpine AS builder
 
+# Go can fall back to fetching the pinned revision directly with Git.
+RUN apk add --no-cache git
+
 # Build the official RELEASE.2025-10-15T17-29-55Z source; public MinIO images
 # are no longer available. Pin the commit rather than following a moving tag.
 RUN CGO_ENABLED=0 GOBIN=/out go install -trimpath -ldflags="-s -w" \
