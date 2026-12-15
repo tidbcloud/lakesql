@@ -48,7 +48,7 @@ async fn select_null() {
     {
         let conn = prepare().await;
         conn.exec("SET format_null_as_str=1").await.unwrap();
-        let row = conn.query_row("select * from select_null").await.unwrap();
+        let row = conn.query("select * from select_null").one().await.unwrap();
         assert!(row.is_some());
         let row = row.unwrap();
         let (val1, val2, val3): (Option<String>, Option<u64>, Option<String>) =
@@ -62,7 +62,7 @@ async fn select_null() {
         let client = Client::new(dsn.to_string());
         let conn = client.get_conn().await.unwrap();
         conn.exec("SET format_null_as_str=0").await.unwrap();
-        let row = conn.query_row("select * from select_null").await.unwrap();
+        let row = conn.query("select * from select_null").one().await.unwrap();
         assert!(row.is_some());
         let row = row.unwrap();
         let (val1, val2, val3): (Option<String>, Option<u64>, Option<String>) =
@@ -80,7 +80,7 @@ async fn select_null() {
 #[tokio::test]
 async fn select_string() {
     let conn = prepare().await;
-    let row = conn.query_row("select 'hello'").await.unwrap();
+    let row = conn.query("select 'hello'").one().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (String,) = row.try_into().unwrap();
@@ -132,7 +132,7 @@ async fn select_params() {
 #[tokio::test]
 async fn select_boolean() {
     let conn = prepare().await;
-    let row = conn.query_row("select true").await.unwrap();
+    let row = conn.query("select true").one().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (bool,) = row.try_into().unwrap();
@@ -142,7 +142,7 @@ async fn select_boolean() {
 #[tokio::test]
 async fn select_u16() {
     let conn = prepare().await;
-    let row = conn.query_row("select to_uint16(15532)").await.unwrap();
+    let row = conn.query("select to_uint16(15532)").one().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (u16,) = row.try_into().unwrap();
@@ -153,7 +153,8 @@ async fn select_u16() {
 async fn select_f64() {
     let conn = prepare().await;
     let row = conn
-        .query_row("select to_float64(3.1415925)")
+        .query("select to_float64(3.1415925)")
+        .one()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -166,7 +167,8 @@ async fn select_f64() {
 async fn select_date() {
     let conn = prepare().await;
     let row = conn
-        .query_row("select to_date('2023-03-28')")
+        .query("select to_date('2023-03-28')")
+        .one()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -185,7 +187,8 @@ async fn select_date() {
 async fn select_datetime() {
     let conn = prepare().await;
     let row = conn
-        .query_row("select to_datetime('2023-03-28 12:34:56.789')")
+        .query("select to_datetime('2023-03-28 12:34:56.789')")
+        .one()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -215,10 +218,11 @@ async fn select_datetime_boundaries() {
         conn.exec(&format!("SET timezone = '{tz}'")).await.unwrap();
         // The UTC instant stays within SQL bounds, even when its local year is 10000.
         let row = conn
-            .query_row(
+            .query(
                 "SELECT to_timestamp(253402300799999999), \
                  to_timestamp_tz('9999-12-31 23:59:59.999999 +0530')",
             )
+            .one()
             .await
             .unwrap()
             .unwrap();
@@ -243,7 +247,8 @@ async fn select_datetime_boundaries() {
 async fn select_decimal() {
     let conn = prepare().await;
     let row = conn
-        .query_row("select 1::Decimal(15,2), 2.0 + 3.0")
+        .query("select 1::Decimal(15,2), 2.0 + 3.0")
+        .one()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -292,7 +297,8 @@ async fn select_decimal() {
 async fn select_nullable() {
     let conn = prepare().await;
     let row = conn
-        .query_row("select sum(number) from numbers(0)")
+        .query("select sum(number) from numbers(0)")
+        .one()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -305,7 +311,8 @@ async fn select_nullable() {
 async fn select_nullable_u64() {
     let conn = prepare().await;
     let row = conn
-        .query_row("select sum(number) from numbers(100)")
+        .query("select sum(number) from numbers(100)")
+        .one()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -318,12 +325,13 @@ async fn select_nullable_u64() {
 async fn select_array() {
     let conn = prepare().await;
 
-    let row1 = conn.query_row("select []").await.unwrap().unwrap();
+    let row1 = conn.query("select []").one().await.unwrap().unwrap();
     let (val1,): (Vec<String>,) = row1.try_into().unwrap();
     assert_eq!(val1, Vec::<String>::new());
 
     let row2 = conn
-        .query_row("select [1, 2, 3, 4, 5]")
+        .query("select [1, 2, 3, 4, 5]")
+        .one()
         .await
         .unwrap()
         .unwrap();
@@ -331,7 +339,8 @@ async fn select_array() {
     assert_eq!(val2, vec![1, 2, 3, 4, 5]);
 
     let row3 = conn
-        .query_row("select [10::Decimal(15,2), 1.1+2.3]")
+        .query("select [10::Decimal(15,2), 1.1+2.3]")
+        .one()
         .await
         .unwrap()
         .unwrap();
@@ -339,7 +348,8 @@ async fn select_array() {
     assert_eq!(val3, vec!["10.00".to_string(), "3.40".to_string()]);
 
     let row4 = conn
-        .query_row("select [to_binary('xyz')]")
+        .query("select [to_binary('xyz')]")
+        .one()
         .await
         .unwrap()
         .unwrap();
@@ -351,12 +361,13 @@ async fn select_array() {
 async fn select_map() {
     let conn = prepare().await;
 
-    let row1 = conn.query_row("select {}").await.unwrap().unwrap();
+    let row1 = conn.query("select {}").one().await.unwrap().unwrap();
     let (val1,): (HashMap<u8, u8>,) = row1.try_into().unwrap();
     assert_eq!(val1, HashMap::new());
 
     let row2 = conn
-        .query_row("select {'k1':'v1','k2':'v2'}")
+        .query("select {'k1':'v1','k2':'v2'}")
+        .one()
         .await
         .unwrap()
         .unwrap();
@@ -372,7 +383,8 @@ async fn select_map() {
     );
 
     let row3 = conn
-        .query_row("select {'xx':to_date('2020-01-01')}")
+        .query("select {'xx':to_date('2020-01-01')}")
+        .one()
         .await
         .unwrap()
         .unwrap();
@@ -388,7 +400,8 @@ async fn select_map() {
     );
 
     let row4 = conn
-        .query_row("select {1: 'a', 2: 'b'}")
+        .query("select {1: 'a', 2: 'b'}")
+        .one()
         .await
         .unwrap()
         .unwrap();
@@ -406,7 +419,8 @@ async fn select_tuple() {
     let conn = prepare().await;
 
     let row1 = conn
-        .query_row("select (parse_json('[1,2]'), [1,2], true)")
+        .query("select (parse_json('[1,2]'), [1,2], true)")
+        .one()
         .await
         .unwrap()
         .unwrap();
@@ -414,7 +428,8 @@ async fn select_tuple() {
     assert_eq!(val1, ("[1,2]".to_string(), vec![1, 2], true,));
 
     let row2 = conn
-        .query_row("select (to_binary('xyz'), to_timestamp('2024-10-22 10:11:12'))")
+        .query("select (to_binary('xyz'), to_timestamp('2024-10-22 10:11:12'))")
+        .one()
         .await
         .unwrap()
         .unwrap();
@@ -440,7 +455,8 @@ async fn select_bitmap() {
     // TODO:
     // let (conn, _) = prepare("select_bitmap_string").await;
     // let mut rows = conn
-    //     .query_iter("select build_bitmap([1,2,3,4,5,6]), 11::String")
+    //     .query("select build_bitmap([1,2,3,4,5,6]), 11::String")
+    //     .iter()
     //     .await
     //     .unwrap();
     // let mut result = vec![];
@@ -462,7 +478,8 @@ async fn select_geometry() {
 async fn select_multiple_columns() {
     let conn = prepare().await;
     let row = conn
-        .query_row("select to_uint8(1), to_float64(2.2), '3'")
+        .query("select to_uint8(1), to_float64(2.2), '3'")
+        .one()
         .await
         .unwrap();
     assert!(row.is_some());
@@ -476,7 +493,7 @@ async fn select_multiple_columns() {
 #[tokio::test]
 async fn select_multiple_rows() {
     let conn = prepare().await;
-    let row = conn.query_row("select * from numbers(3)").await.unwrap();
+    let row = conn.query("select * from numbers(3)").one().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (u64,) = row.try_into().unwrap();
@@ -486,7 +503,7 @@ async fn select_multiple_rows() {
 #[tokio::test]
 async fn select_sleep() {
     let conn = prepare().await;
-    let row = conn.query_row("select SLEEP(3);").await.unwrap();
+    let row = conn.query("select SLEEP(3);").one().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (u8,) = row.try_into().unwrap();

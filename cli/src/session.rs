@@ -119,7 +119,7 @@ impl Session {
             }
             // server keywords
             if !settings.no_auto_complete {
-                let rows = conn.query_iter(PROMPT_SQL).await;
+                let rows = conn.query(PROMPT_SQL).iter().await;
                 match rows {
                     Ok(mut rows) => {
                         let mut count = 0;
@@ -241,7 +241,7 @@ impl Session {
         }
 
         // license info
-        match self.conn.query_iter("call admin$license_info()").await {
+        match self.conn.query("call admin$license_info()").iter().await {
             Ok(mut rows) => {
                 let row = rows.next().await.unwrap()?;
                 let linfo: LicenseInfo = row
@@ -493,7 +493,7 @@ impl Session {
                     QueryKind::Put(l, r) => self.conn.put_files(&l, &r).await?,
                     QueryKind::Get(l, r) => self.conn.get_files(&l, &r).await?,
                     QueryKind::GenData(t, s, o) => self.gendata(t, s, o).await?,
-                    _ => self.conn.query_iter_ext(query).await?,
+                    _ => self.conn.query(query).iter_ext().await?,
                 };
 
                 let mut displayer = FormatDisplay::new(
