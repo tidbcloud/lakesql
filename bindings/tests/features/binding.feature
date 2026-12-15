@@ -58,6 +58,10 @@ Feature: Lake Driver
         Given A new Lake Driver Client
         Then last_query_id should return query ID after execution
 
+    Scenario: Structured SQL errors
+        Given A new Lake Driver Client
+        Then SQL error should report code, SQLSTATE and query ID
+
     Scenario: Kill Query API Error Handling
         Given A new Lake Driver Client
         Then killQuery should return error for non-existent query ID

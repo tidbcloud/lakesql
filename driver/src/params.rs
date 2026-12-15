@@ -99,20 +99,15 @@ impl Params {
 
     /// Merge parameters of the same binding style.
     ///
-    /// Panics when mixing positional and named parameters. Use [`Self::try_merge`]
-    /// to handle a mismatch without panicking.
-    pub fn merge(&mut self, other: Params) {
-        self.try_merge(other)
-            .expect("Cannot merge QuestionParams with NamedParams");
-    }
-
-    /// Merge parameters, returning an error if their binding styles differ.
+    /// Returns an invalid-argument error (SQLSTATE `22023`) when the two
+    /// params use different binding styles (`QuestionParams` vs
+    /// `NamedParams`); previously this panicked.
     pub fn try_merge(&mut self, other: Params) -> Result<()> {
         match (self, other) {
             (Params::QuestionParams(vec1), Params::QuestionParams(vec2)) => vec1.extend(vec2),
             (Params::NamedParams(map1), Params::NamedParams(map2)) => map1.extend(map2),
             _ => {
-                return Err(Error::BadArgument(
+                return Err(Error::bad_argument(
                     "Cannot merge QuestionParams with NamedParams".to_string(),
                 ));
             }
@@ -336,7 +331,7 @@ mod tests {
         let mut params = params! {1};
         assert!(matches!(
             params.try_merge(params! {name => "value"}),
-            Err(Error::BadArgument(_))
+            Err(e) if e.sql_state() == "22023"
         ));
         params.try_merge(params! {2}).unwrap();
         assert_eq!(params.to_json_value(), serde_json::json!([1, 2]));

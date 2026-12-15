@@ -22,7 +22,7 @@ use lake_client::GeometryDataType;
 
 pub fn convert_geometry(raw_data: &[u8], typ: GeometryDataType) -> Result<String> {
     let (geo, srid) =
-        ewkb_to_geo(&mut Ewkb(raw_data)).map_err(|e| Error::Parsing(e.to_string()))?;
+        ewkb_to_geo(&mut Ewkb(raw_data)).map_err(|e| Error::bad_argument(e.to_string()))?;
     match typ {
         GeometryDataType::WKB => geo.to_wkb(geo.dims()).map(hex::encode_upper),
         GeometryDataType::WKT => geo.to_wkt(),
@@ -30,7 +30,7 @@ pub fn convert_geometry(raw_data: &[u8], typ: GeometryDataType) -> Result<String
         GeometryDataType::EWKT => geo.to_ewkt(srid),
         GeometryDataType::GEOJSON => geo.to_json(),
     }
-    .map_err(|e| Error::Parsing(e.to_string()))
+    .map_err(|e| Error::bad_argument(e.to_string()))
 }
 
 // Process EWKB input and return Geometry object and SRID.
@@ -41,7 +41,7 @@ pub fn ewkb_to_geo<B: AsRef<[u8]>>(ewkb: &mut Ewkb<B>) -> Result<(Geometry<f64>,
     let geo = ewkb_processor
         .geo_writer
         .take_geometry()
-        .ok_or_else(|| Error::Parsing("Invalid ewkb format".to_string()))?;
+        .ok_or_else(|| Error::bad_argument("Invalid ewkb format".to_string()))?;
     let srid = ewkb_processor.srid;
     Ok((geo, srid))
 }

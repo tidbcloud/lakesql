@@ -53,9 +53,125 @@ async fn detached_kill_does_not_replay_after_an_ambiguous_failure() {
 }
 
 #[tokio::test]
+async fn detached_kill_connect_error_depends_on_acceptance() {
+    for next in [None, Some("/page"), Some("/stats")] {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let dsn = format!("lake://root:@127.0.0.1:{port}/default?sslmode=disable&login=disable&presign=off&retry_count=1");
+        let client = APIClient::new(&dsn, None).await.unwrap();
+        let server = match next {
+            Some(uri) => Some(tokio::spawn(async move {
+                let (stream, _) = socket.accept().await.unwrap();
+                // Refuse all follow-up connections before delivering the accepted response.
+                drop(socket);
+                handle_connection(
+                    stream,
+                    Arc::default(),
+                    Arc::new(move |request| {
+                        assert_eq!(request.path, "/v1/query");
+                        let mut reply = query_reply(Some(uri), json!([]));
+                        reply["stats_uri"] = json!("/stats");
+                        MockReply::json(reply)
+                    }),
+                    Arc::default(),
+                )
+                .await;
+            })),
+            None => {
+                drop(socket);
+                None
+            }
+        };
+        let error = client.kill_query("target-q").await.unwrap_err();
+        assert_eq!(
+            error.sql_state(),
+            if next.is_some() { "08007" } else { "08001" },
+            "{error}"
+        );
+        assert_eq!(error.query_id(), Some("target-q"));
+        assert!(matches!(error.request_kind(), Some(RequestKind::QueryKill)));
+        if let Some(server) = server {
+            server.await.unwrap();
+        }
+        let error = client
+            .query_page("accepted-q", "/page", &None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.sql_state(), "08007", "{error}");
+        assert_eq!(error.query_id(), Some("accepted-q"));
+    }
+}
+
+#[tokio::test]
+async fn detached_kill_status_preserves_definitive_errors_but_not_connect_state() {
+    for (next, state) in [
+        ("/page", "08007"),
+        ("/stats", "08007"),
+        ("/stats", "42501"),
+        ("/stats", "timeout"),
+    ] {
+        let server = MockServer::new(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/v1/query") => {
+                    let mut reply = query_reply(Some(next), json!([]));
+                    reply["stats_uri"] = json!("/stats");
+                    MockReply::json(reply)
+                }
+                ("GET", path) if path == next => match state {
+                    "08007" => MockReply {
+                        status: 503,
+                        ..MockReply::json(
+                            json!({"error":{"kind":"NoAvailableInstance","message":"busy"}}),
+                        )
+                    },
+                    "42501" => MockReply::json(
+                        json!({"state":"Failed","error":{"message":"denied","sql_state":"42501"}}),
+                    ),
+                    "timeout" => MockReply::json(json!({"state":"Running"})),
+                    _ => unreachable!(),
+                },
+                _ => panic!("unexpected request {} {}", request.method, request.path),
+            }
+        })
+        .await;
+        let mut client = unshared_client(&server).await;
+        client.page_request_timeout = Duration::from_millis(250);
+        let error = server
+            .wait_for(client.kill_query("target-q"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.query_id(), Some("target-q"));
+        assert_eq!(
+            error.sql_state(),
+            if state == "timeout" { "08007" } else { state },
+            "{error}"
+        );
+        if state == "timeout" {
+            assert!(
+                error
+                    .to_string()
+                    .contains("timed out waiting for KILL QUERY status"),
+                "{error}"
+            );
+            let requests = server.requests.lock();
+            assert!(requests.len() >= 2);
+            assert!(requests[1..].iter().all(|r| r.method == "GET"));
+        } else {
+            server.assert_native_requests(2);
+        }
+    }
+}
+
+#[tokio::test]
 async fn early_kill_retries_only_while_registration_is_pending() {
     const MISSING: &str = "Query ID pending not found on node other";
-    for case in ["registered", "unrelated 404", "deadline"] {
+    for case in [
+        "registered",
+        "unrelated 404",
+        "deadline",
+        "permission after 404",
+    ] {
+        let sent = std::sync::atomic::AtomicUsize::new(0);
         let seen = Arc::new(Notify::new());
         let gate = Arc::new(Notify::new());
         let server = MockServer::new({
@@ -78,6 +194,18 @@ async fn early_kill_retries_only_while_registration_is_pending() {
                     }
                     ("unrelated 404", None) => not_found("Unrelated 404"),
                     ("deadline", None) => not_found(MISSING),
+                    ("permission after 404", None) => {
+                        if sent.fetch_add(1, Ordering::Relaxed) == 0 {
+                            not_found(MISSING)
+                        } else {
+                            MockReply {
+                                status: 403,
+                                ..MockReply::json(
+                                    json!({"error":{"message":"denied","sql_state":"42501"}}),
+                                )
+                            }
+                        }
+                    }
                     _ => panic!("unexpected sticky node: {node:?}"),
                 }
             }
@@ -89,7 +217,7 @@ async fn early_kill_retries_only_while_registration_is_pending() {
         client.server_version = Some(Version::new(1, 2, 960));
         assert!(matches!(
             client.kill_query("unknown").await,
-            Err(Error::BadArgument(_))
+            Err(ref e) if e.sql_state() == "22023" && e.query_id() == Some("unknown")
         ));
         let mut submission = QuerySubmission::new(&client, "pending".into());
         submission.begin_attempt();
@@ -107,6 +235,8 @@ async fn early_kill_retries_only_while_registration_is_pending() {
             let mut body = query_reply(Some("/v1/query/pending/page/0"), json!([]));
             body["id"] = json!("pending");
             let response = HttpResponseData {
+                attempts: 1,
+                prior_attempt_maybe_sent: false,
                 status: StatusCode::OK,
                 headers: HeaderMap::new(),
                 body: Bytes::from(body.to_string()),
@@ -124,14 +254,24 @@ async fn early_kill_retries_only_while_registration_is_pending() {
                 .wait_for(client.kill_query("pending"))
                 .await
                 .unwrap_err();
-            assert_eq!(error.status_code(), Some(StatusCode::NOT_FOUND));
-            if case == "deadline" {
-                assert!(error.to_string().contains(MISSING));
-                assert!(started.elapsed() >= Duration::from_secs(2));
-                assert!(server.requests.lock().len() > 1);
+            assert_eq!(error.query_id(), Some("pending"));
+            if case == "permission after 404" {
+                assert_eq!(error.sql_state(), "42501");
+                assert_eq!(error.attempts(), 2);
+                server.assert_native_requests(2);
             } else {
-                assert!(error.to_string().contains("Unrelated 404"));
-                server.assert_native_requests(1);
+                assert_eq!(error.status_code(), Some(StatusCode::NOT_FOUND));
+                if case == "deadline" {
+                    assert!(error.to_string().contains(MISSING));
+                    assert!(started.elapsed() >= Duration::from_secs(2));
+                    let sent = server.requests.lock().len();
+                    assert!(sent > 1);
+                    assert_eq!(error.attempts() as usize, sent);
+                } else {
+                    assert!(error.to_string().contains("Unrelated 404"));
+                    assert_eq!(error.attempts(), 1);
+                    server.assert_native_requests(1);
+                }
             }
         }
     }
@@ -161,6 +301,8 @@ async fn corrupt_arrow_batch_keeps_the_server_id_owned() {
     }
     bytes.truncate(bytes.len() - 100);
     let response = HttpResponseData {
+        attempts: 1,
+        prior_attempt_maybe_sent: false,
         status: StatusCode::OK,
         headers: HeaderMap::from_iter([(
             CONTENT_TYPE,
@@ -173,7 +315,9 @@ async fn corrupt_arrow_batch_keeps_the_server_id_owned() {
     submission.begin_attempt();
     let result = client.handle_page(response, Some("client-id")).await;
     drop(submission);
-    assert!(matches!(result, Err(Error::Decode(e)) if e.contains("arrow batch")));
+    assert!(
+        matches!(result, Err(e) if e.sql_state() == "08P01" && e.to_string().contains("arrow batch"))
+    );
     assert_eq!(client.last_query_id().as_deref(), Some("q1"));
     let owned = client.owned_queries.lock();
     assert_eq!(owned.is_reading("q1"), Some(false));

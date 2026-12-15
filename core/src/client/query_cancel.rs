@@ -35,24 +35,34 @@ impl APIClient {
     /// SQL cancellation requires server support (v1.2.966-nightly or later).
     pub async fn kill_query(&self, query_id: &str) -> Result<()> {
         if query_id.is_empty() || query_id.chars().any(char::is_control) {
-            return Err(Error::BadArgument(
+            return Err(Error::bad_argument(
                 "query ID must be nonempty and contain no control characters".into(),
             ));
         }
+        self.kill_query_inner(query_id).await.map_err(|e| {
+            e.with_request_kind(RequestKind::QueryKill)
+                .with_query_id(query_id)
+        })
+    }
+
+    async fn kill_query_inner(&self, query_id: &str) -> Result<()> {
         let target = self.owned_queries.lock().kill_target(query_id);
         let Some(mut target) = target else {
             return self.kill_query_by_sql(query_id).await;
         };
         let deadline = tokio::time::Instant::now() + self.kill_registration_wait();
         let mut delay = Duration::from_millis(50);
+        let mut earlier_attempts = 0;
         loop {
             let result = self
                 .end_query(query_id, true, target.node_id.as_deref())
-                .await;
+                .await
+                .map_err(|error| error.add_attempts(earlier_attempts));
             let error = match result {
                 Err(e) if target.retry_not_found && is_query_not_found(&e, query_id) => e,
                 result => return result,
             };
+            earlier_attempts = error.attempts();
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(error);
@@ -79,7 +89,7 @@ impl APIClient {
     async fn kill_query_by_sql(&self, query_id: &str) -> Result<()> {
         if let Some(version) = &self.server_version {
             if !self.capability.kill_query_by_id {
-                return Err(Error::BadArgument(format!(
+                return Err(Error::bad_argument(format!(
                     "cross-connection cancellation needs a server newer than v1.2.965 (server is v{version})"
                 )));
             }
@@ -89,19 +99,7 @@ impl APIClient {
             "KILL QUERY '{}'",
             query_id.replace('\\', "\\\\").replace('\'', "''")
         );
-        self.exec_detached_kill(&sql).await.map_err(|e| match e {
-            Error::WithContext {
-                inner, retry_times, ..
-            } => Error::WithContext {
-                inner,
-                request_kind: Some(RequestKind::QueryKill),
-                query_id: Some(query_id.into()),
-                retry_times,
-            },
-            other => other
-                .with_context(RequestKind::QueryKill)
-                .with_query_id(query_id),
-        })
+        self.exec_detached_kill(&sql).await
     }
 
     /// Use the regular HTTP session cookie and configured credentials. Only the
@@ -129,16 +127,13 @@ impl APIClient {
         let response = self
             .query_request_helper(request, false, RequestKind::QueryKill, None)
             .await?;
-        let mut resp: QueryResponse = Self::decode_detached_page(response)?;
+        let (mut resp, mut attempts) = Self::decode_detached_query_page(response)?;
         loop {
-            if let Some(error) = resp.error {
-                return Err(Error::QueryFailed(error));
-            }
             let Some(next_uri) = resp.next_uri else {
-                return detached_outcome(&resp.state);
+                return detached_outcome(&resp.state).map_err(|e| e.with_attempts(attempts));
             };
             if resp.final_uri.as_deref() == Some(&next_uri) {
-                detached_outcome(&resp.state)?;
+                detached_outcome(&resp.state).map_err(|e| e.with_attempts(attempts))?;
             } else if resp.stats_uri.as_deref() == Some(&next_uri) {
                 // The state-only URI has no result page envelope.
                 tokio::time::timeout(
@@ -146,12 +141,17 @@ impl APIClient {
                     self.wait_for_detached_query(&resp.id, &next_uri, &resp.node_id),
                 )
                 .await
-                .map_err(|_| Error::Request("timed out waiting for KILL QUERY status".into()))??;
+                .map_err(|elapsed| {
+                    Error::from(std::io::Error::from(elapsed))
+                        .with_unknown_outcome("timed out waiting for KILL QUERY status")
+                })?
+                .map_err(Error::after_acceptance)?;
             } else {
-                let response = self
+                (resp, attempts) = self
                     .send_page_request(&resp.id, &next_uri, &resp.node_id, false)
-                    .await?;
-                resp = Self::decode_detached_page(response)?;
+                    .await
+                    .and_then(Self::decode_detached_query_page)
+                    .map_err(Error::after_acceptance)?;
                 continue;
             }
             // The final response is cleanup only; the execution outcome above
@@ -174,23 +174,47 @@ impl APIClient {
             let response = self
                 .send_page_request(query_id, state_uri, node_id, false)
                 .await?;
-            let status: DetachedQueryState = Self::decode_detached_page(response)?;
+            let status: DetachedQueryState = Self::decode_detached_page(&response)?;
             if let Some(error) = status.error {
-                return Err(Error::QueryFailed(error));
+                return Err(Self::detached_query_error(error, &response));
             }
             match status.state.as_str() {
                 "Running" | "Starting" => sleep(delay).await,
-                _ => return detached_outcome(&status.state),
+                _ => {
+                    return detached_outcome(&status.state)
+                        .map_err(|e| e.with_attempts(response.attempts))
+                }
             }
             delay = (delay * 2).min(Duration::from_secs(1));
         }
     }
 
-    fn decode_detached_page<T: for<'a> Deserialize<'a>>(response: HttpResponseData) -> Result<T> {
+    fn decode_detached_query_page(response: HttpResponseData) -> Result<(QueryResponse, u32)> {
+        let page: QueryResponse = Self::decode_detached_page(&response)?;
+        if let Some(error) = page.error {
+            return Err(Self::detached_query_error(error, &response));
+        }
+        Ok((page, response.attempts))
+    }
+
+    fn detached_query_error(error: ErrorCode, response: &HttpResponseData) -> Error {
+        Error::new(ErrorKind::QueryFailed(
+            error.with_origin(response.is_from_gateway()),
+        ))
+        .with_attempts(response.attempts)
+    }
+
+    fn decode_detached_page<T: for<'a> Deserialize<'a>>(response: &HttpResponseData) -> Result<T> {
         if response.status != StatusCode::OK {
-            return Err(Self::status_body_to_error(response.status, &response.body));
+            return Err(Self::request_error(
+                response.status_error(),
+                RequestKind::QueryKill,
+                None,
+                response.attempts,
+            ));
         }
         json_from_slice(&response.body)
+            .map_err(|e| Self::request_error(e, RequestKind::QueryKill, None, response.attempts))
     }
 }
 
@@ -198,25 +222,30 @@ fn detached_outcome(state: &str) -> Result<()> {
     if state == "Succeeded" {
         Ok(())
     } else {
-        Err(Error::Request(format!(
+        Err(Error::protocol(format!(
             "KILL QUERY did not complete successfully (state: {state})"
         )))
     }
 }
 
 fn is_query_not_found(error: &Error, query_id: &str) -> bool {
-    let body = match error {
-        Error::WithContext { inner, .. } => return is_query_not_found(inner, query_id),
-        Error::Response {
-            status: StatusCode::NOT_FOUND,
-            msg,
-        } => msg,
-        _ => return false,
+    let ErrorKind::HttpStatus {
+        status: StatusCode::NOT_FOUND,
+        body,
+        error,
+    } = error.kind()
+    else {
+        return false;
     };
     let prefix = format!("Query ID {query_id} not found on node ");
+    if error
+        .as_ref()
+        .is_some_and(|e| e.message.starts_with(&prefix))
+    {
+        return true;
+    }
     if body.starts_with(&prefix) {
         return true;
     }
-    serde_json::from_str::<ResponseWithErrorCode>(body)
-        .is_ok_and(|response| response.error.message.starts_with(&prefix))
+    false
 }

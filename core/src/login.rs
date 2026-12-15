@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::{Error, RequestKind, Result};
+use crate::error::{Error, ErrorKind, RequestKind, Result};
 use crate::error_code::{ErrorCode, ResponseWithErrorCode};
 use crate::session::SessionState;
 use reqwest::StatusCode;
@@ -54,43 +54,48 @@ enum LoginResponse {
     Err { error: ErrorCode },
 }
 
-pub(crate) fn decode_login_version(status: StatusCode, body: &[u8]) -> Result<Version> {
+pub(crate) fn decode_login_version(
+    status: StatusCode,
+    body: &[u8],
+    from_gateway: bool,
+) -> Result<Version> {
     // A server may still send credentials or echo sensitive values in an error.
     // Keep the HTTP status, server error code, and decode location, not the text.
     if status != StatusCode::OK {
         let error = match serde_json::from_slice::<ResponseWithErrorCode>(body) {
-            Ok(resp) => {
-                Error::from_status_error_code(status, sanitized_auth_error(resp.error.code))
-            }
-            Err(_) => Error::Response {
+            Ok(resp) => Error::http_status_with_error(
                 status,
-                msg: " authentication response body omitted".to_string(),
-            },
+                sanitized_auth_error(resp.error.with_origin(from_gateway)),
+            ),
+            Err(_) => {
+                Error::http_status_message(status, "authentication response body omitted".into())
+            }
         };
-        return Err(error.with_context(RequestKind::Login));
+        return Err(error.with_request_kind(RequestKind::Login));
     }
     let response = serde_json::from_slice(body).map_err(|e| {
-        Error::Decode(format!(
+        Error::protocol(format!(
             "invalid authentication JSON response ({:?}, line {}, column {})",
             e.classify(),
             e.line(),
             e.column()
         ))
-        .with_context(RequestKind::Login)
+        .with_request_kind(RequestKind::Login)
     })?;
     match response {
         LoginResponse::Ok { version } => version.parse().map_err(|_| {
-            Error::Decode("invalid server version in login response".into())
-                .with_context(RequestKind::Login)
+            Error::protocol("invalid server version in login response".into())
+                .with_request_kind(RequestKind::Login)
         }),
-        LoginResponse::Err { error } => Err(Error::AuthFailure(sanitized_auth_error(error.code))),
+        LoginResponse::Err { error } => Err(Error::new(ErrorKind::QueryFailed(
+            sanitized_auth_error(error.with_origin(from_gateway)),
+        ))
+        .with_request_kind(RequestKind::Login)),
     }
 }
 
-fn sanitized_auth_error(code: u16) -> ErrorCode {
-    ErrorCode {
-        code,
-        message: "authentication request failed (server message omitted)".to_string(),
-        detail: None,
-    }
+fn sanitized_auth_error(mut error: ErrorCode) -> ErrorCode {
+    error.message = "authentication request failed (server message omitted)".into();
+    error.detail = None;
+    error
 }

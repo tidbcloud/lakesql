@@ -435,6 +435,20 @@ async def _(context):
     assert query_id3 != query_id4, "Query IDs should be different"
 
 
+@then("SQL error should report code, SQLSTATE and query ID")
+async def _(context):
+    try:
+        await context.conn.exec("SELECT * FROM missing_table_for_error_attributes")
+    except tidbcloudlake_driver.Error as err:
+        assert err.code == 1025, err
+        assert err.sqlstate == "42P01", err
+        assert err.query_id, err
+        assert err.attempts == 1, err
+        assert isinstance(err, tidbcloudlake_driver.ProgrammingError), err
+    else:
+        raise AssertionError("expected an unknown table error")
+
+
 @then("killQuery should return error for non-existent query ID")
 async def _(context):
     # Test API signature

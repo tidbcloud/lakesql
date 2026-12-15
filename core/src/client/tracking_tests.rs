@@ -37,6 +37,7 @@ struct MockReply {
     status: u16,
     body: String,
     truncated: bool,
+    gateway: bool,
     gate: Option<Arc<Notify>>,
 }
 
@@ -46,6 +47,7 @@ impl MockReply {
             status: 200,
             body: body.to_string(),
             truncated: false,
+            gateway: false,
             gate: None,
         }
     }
@@ -185,10 +187,15 @@ async fn handle_connection(
             "HTTP/1.1 {} Mock\r\n",
             "Content-Length: {}\r\n",
             "Content-Type: application/json\r\n",
-            "Connection: close\r\n\r\n{}"
+            "Connection: close\r\n{}\r\n{}"
         ),
         reply.status,
         reply.body.len() + usize::from(reply.truncated),
+        if reply.gateway {
+            "X-Databend-Query-Source: gateway\r\n"
+        } else {
+            ""
+        },
         reply.body,
     );
     // Dropping Pages can deliberately close a pending connection.
@@ -285,6 +292,211 @@ impl MockServer {
         for request in requests.iter() {
             assert_eq!(request.headers["authorization"], "Basic cm9vdDo=");
         }
+    }
+}
+
+#[tokio::test]
+async fn gateway_query_503_retries_only_an_unforwarded_submission() {
+    for gateway in [false, true] {
+        for (kind, state, attempts) in [
+            (Some("RequestInterrupted"), "08007", 1),
+            (Some("NoAvailableInstance"), "08001", 3),
+            // A header alone identifies the Gateway but does not prove it
+            // refrained from forwarding. Preserve legacy plain 503 retries.
+            (None, "58000", if gateway { 1 } else { 3 }),
+        ] {
+            let server = MockServer::new(move |request| {
+                assert_eq!(
+                    (request.method.as_str(), request.path.as_str()),
+                    ("POST", "/v1/query")
+                );
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["sql"], "INSERT INTO t VALUES (1)");
+                let body = match kind {
+                    Some(kind) => {
+                        json!({"error": {"kind":kind,"message":"unavailable"}}).to_string()
+                    }
+                    None => "service unavailable".into(),
+                };
+                MockReply {
+                    status: 503,
+                    body,
+                    gateway,
+                    ..MockReply::json(Value::Null)
+                }
+            })
+            .await;
+            let mut client = Arc::try_unwrap(client(&server).await).ok().unwrap();
+            client.retry_count = 3;
+            client.retry_delay_secs = 0;
+            let error = server
+                .wait_for(Arc::new(client).query_all("INSERT INTO t VALUES (1)", None))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.sql_state(),
+                state,
+                "{kind:?}, gateway={gateway}: {error}"
+            );
+            assert_eq!(error.attempts(), attempts as u32);
+            server.assert_native_requests(attempts);
+        }
+    }
+}
+
+fn unforwarded_reply() -> MockReply {
+    MockReply {
+        status: 503,
+        ..MockReply::json(json!({"error":{"kind":"NoAvailableInstance","message":"busy"}}))
+    }
+}
+
+#[tokio::test]
+async fn final_gateway_rejection_cannot_clear_an_ambiguous_submission() {
+    use std::sync::atomic::AtomicUsize;
+
+    for (first, state) in [
+        ("timeout", "08007"),
+        ("plain_503", "08007"),
+        ("unforwarded", "08001"),
+    ] {
+        let requests = AtomicUsize::new(0);
+        let server = MockServer::new(move |request| {
+            assert_eq!(
+                (request.method.as_str(), request.path.as_str()),
+                ("POST", "/v1/query")
+            );
+            if requests.fetch_add(1, Ordering::Relaxed) == 0 {
+                match first {
+                    "timeout" => {
+                        return MockReply {
+                            gate: Some(Arc::new(Notify::new())),
+                            ..MockReply::json(Value::Null)
+                        }
+                    }
+                    "plain_503" => {
+                        return MockReply {
+                            status: 503,
+                            body: "unavailable".into(),
+                            ..MockReply::json(Value::Null)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            unforwarded_reply()
+        })
+        .await;
+        let mut client = Arc::try_unwrap(client(&server).await).ok().unwrap();
+        client.retry_count = 2;
+        client.retry_delay_secs = 0;
+        client.page_request_timeout = Duration::from_millis(500);
+        client.set_last_query_id(Some("previous-id".into()));
+        let client = Arc::new(client);
+        let error = server
+            .wait_for(client.query_all("INSERT INTO t VALUES (1)", None))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.sql_state(), state, "{first}: {error}");
+        assert_eq!(error.attempts(), 2);
+        server.assert_native_requests(2);
+        let requests = server.requests.lock();
+        let id = &requests[0].headers["x-databend-query-id"];
+        assert_eq!(id, &requests[1].headers["x-databend-query-id"]);
+        assert_eq!(error.query_id(), Some(id.as_str()));
+        let last_id = if state == "08007" {
+            id.as_str()
+        } else {
+            "previous-id"
+        };
+        assert_eq!(client.last_query_id().as_deref(), Some(last_id));
+    }
+}
+
+#[tokio::test]
+async fn connect_failure_then_gateway_rejection_is_safe_to_retry() {
+    use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+
+    struct FailFirstLookup {
+        addr: std::net::SocketAddr,
+        fail: AtomicBool,
+    }
+    impl Resolve for FailFirstLookup {
+        fn resolve(&self, _: Name) -> Resolving {
+            let fail = self.fail.swap(false, Ordering::Relaxed);
+            let addr = self.addr;
+            Box::pin(async move {
+                if fail {
+                    Err(io::Error::other("fixture DNS lookup failed").into())
+                } else {
+                    Ok(Box::new(std::iter::once(addr)) as Addrs)
+                }
+            })
+        }
+    }
+
+    let server = MockServer::new(|_| unforwarded_reply()).await;
+    let mut client = Arc::try_unwrap(client(&server).await).ok().unwrap();
+    let addr = server.url.socket_addrs(|| None).unwrap()[0];
+    client.endpoint = Url::parse(&format!("http://lake-retry.test:{}/", addr.port())).unwrap();
+    // Fail before establishing any connection on the first attempt.
+    let resolver = Arc::new(FailFirstLookup {
+        addr,
+        fail: AtomicBool::new(true),
+    });
+    client.cli = HttpClient::builder()
+        .no_proxy()
+        .dns_resolver(resolver)
+        .build()
+        .unwrap();
+    client.retry_count = 2;
+    client.retry_delay_secs = 0;
+    let client = Arc::new(client);
+    let error = server
+        .wait_for(client.query_all("INSERT INTO t VALUES (1)", None))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.sql_state(), "08001", "{error}");
+    assert_eq!(error.attempts(), 2);
+    server.assert_native_requests(1);
+}
+
+#[tokio::test]
+async fn gateway_login_errors_keep_origin_without_response_text() {
+    const SECRET: &str = "do-not-expose-auth-response";
+    for (status, gateway, kind, code, state) in [
+        (503, false, Some("NoAvailableInstance"), 503, "08001"),
+        (200, false, Some("WarehouseNotFound"), 1004, "42704"),
+        (404, true, Some("WarehouseNotFound"), 404, "42704"),
+        (400, true, None, 1004, "XX000"),
+        (401, false, None, 3900, "28000"),
+    ] {
+        let server = MockServer::new(move |request| {
+            assert_eq!(request.path, "/v1/session/login?disable_session_token=true");
+            let mut error = json!({"code": code, "message": SECRET, "detail": SECRET});
+            if let Some(kind) = kind {
+                error["kind"] = json!(kind);
+            }
+            MockReply {
+                status,
+                gateway,
+                ..MockReply::json(json!({"error":error}))
+            }
+        })
+        .await;
+        let mut client = Arc::try_unwrap(client(&server).await).ok().unwrap();
+        let error = server.wait_for(client.login()).await.unwrap_err();
+        assert_eq!(error.sql_state(), state, "{error}");
+        if gateway || kind.is_some() {
+            assert_eq!(error.code(), None, "{error}");
+        }
+        assert!(matches!(error.request_kind(), Some(RequestKind::Login)));
+        assert!(!error.to_string().contains(SECRET));
+        assert!(!format!("{error:?}").contains(SECRET));
+        server.assert_native_requests(1);
     }
 }
 
@@ -586,7 +798,8 @@ async fn completing_one_query_does_not_unregister_another() {
 
 #[tokio::test]
 async fn page_errors_unregister_before_none_or_drop() {
-    for failure in ["http", "decode", "query"] {
+    const CANARY: &str = "page-canary";
+    for failure in ["http", "decode", "query", "gateway"] {
         let server = MockServer::new(move |request| {
             if request.method == "POST" {
                 return MockReply::json(query_reply(Some("/v1/query/q1/page/0"), json!([["1"]])));
@@ -600,17 +813,37 @@ async fn page_errors_unregister_before_none_or_drop() {
                 "decode" => MockReply::json(json!({"invalid":"response"})),
                 "query" => {
                     let mut body = query_reply(None, json!([]));
-                    body["error"] = json!({"code":5100,"message":"query failed"});
+                    body["error"] =
+                        json!({"code":5100,"message":format!("query failed: password='{CANARY}'")});
                     MockReply::json(body)
                 }
+                "gateway" => MockReply {
+                    status: 503,
+                    ..MockReply::json(
+                        json!({"error":{"kind":"NoAvailableInstance","message":"busy"}}),
+                    )
+                },
                 _ => unreachable!(),
             }
         })
         .await;
         let client = client(&server).await;
         let mut pages = tracked_pages(&client, false).await;
-        assert!(pages.next().await.unwrap().is_err());
+        let error = pages.next().await.unwrap().err().expect("page must fail");
+        assert_eq!(error.query_id(), Some("q1"));
+        assert_eq!(error.attempts(), 1);
+        if failure == "gateway" {
+            assert_eq!(error.sql_state(), "08007", "{error}");
+        }
+        if failure == "query" {
+            assert_eq!(error.code(), Some(5100));
+            let message = error.to_string();
+            assert!(message.contains("password='<redacted>'"));
+            assert!(!message.contains(CANARY));
+            assert!(!format!("{error:?}").contains(CANARY));
+        }
         assert!(client.queries_need_heartbeat.lock().is_empty());
+        assert_eq!(client.owned_queries.lock().is_reading("q1"), Some(false));
         client.try_heartbeat().await.unwrap();
         assert!(pages.next().await.is_none());
         drop(pages);

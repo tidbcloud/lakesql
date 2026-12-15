@@ -87,7 +87,7 @@ impl AccessTokenFileAuth {
 impl Auth for AccessTokenFileAuth {
     fn wrap(&self, builder: RequestBuilder) -> Result<RequestBuilder> {
         let token = std::fs::read_to_string(&self.token_file).map_err(|e| {
-            Error::IO(format!(
+            Error::io(format!(
                 "cannot read access token from file {}: {}",
                 self.token_file, e
             ))

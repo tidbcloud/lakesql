@@ -19,6 +19,7 @@ rustls = ["reqwest/rustls-tls"]
 native-tls = ["reqwest/native-tls"]
 
 [dependencies]
+regex = "1"
 tokio-stream = { workspace = true }
 
 arrow-array = { workspace = true }

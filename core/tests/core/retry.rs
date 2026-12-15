@@ -375,9 +375,13 @@ async fn query_id_is_visible_before_first_response() {
             match outcome {
                 "success" => assert!(result.is_ok()),
                 "sql-error" => {
-                    assert!(matches!(result, Err(Error::QueryFailed(code)) if code.code == 1005))
+                    assert!(
+                        matches!(result, Err(ref error) if error.code() == Some(1005) && error.sql_state() == "42601")
+                    )
                 }
-                "invalid-response" => assert!(matches!(result, Err(Error::Decode(_)))),
+                "invalid-response" => {
+                    assert!(matches!(result, Err(ref error) if error.sql_state() == "08P01"))
+                }
                 _ => unreachable!(),
             }
             let expected = if outcome == "invalid-response" {
@@ -386,6 +390,10 @@ async fn query_id_is_visible_before_first_response() {
                 "query-id"
             };
             assert_eq!(client.last_query_id().as_deref(), Some(expected));
+            if let Err(error) = result {
+                assert_eq!(error.query_id(), Some(expected));
+                assert_eq!(error.attempts(), 1);
+            }
         }
         server.await.unwrap();
     }
@@ -409,36 +417,46 @@ async fn query_id_rolls_back_when_no_attempt_was_sent() {
 }
 
 #[tokio::test]
-async fn query_id_survives_connect_failure_after_a_503() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let request = read_request(&mut stream).await.unwrap();
-        drop(listener); // The retry cannot connect after this response.
-        write_response(
-            &mut stream,
-            503,
-            "text/plain",
-            "unavailable",
-            Duration::ZERO,
-        )
-        .await
-        .unwrap();
-        request.query_id.unwrap()
-    });
-    let client = APIClient::new(&build_dsn(port, 2, "presign=off"), None)
-        .await
-        .unwrap();
-    client.set_last_query_id(Some("previous-id".to_owned()));
-    assert!(matches!(
-        client.query_all("select 42", None).await,
-        Err(Error::WithContext {
-            retry_times: Some(1),
-            ..
-        })
-    ));
-    assert_eq!(client.last_query_id(), Some(server.await.unwrap()));
+async fn connect_failure_after_503_preserves_only_ambiguous_attempts() {
+    for (content_type, body, expected) in [
+        ("text/plain", "unavailable", "08007"),
+        (
+            "application/json",
+            r#"{"error":{"kind":"NoAvailableInstance","message":"busy"}}"#,
+            "08001",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await.unwrap();
+            drop(listener); // The retry cannot connect after this response.
+            write_response(&mut stream, 503, content_type, body, Duration::ZERO)
+                .await
+                .unwrap();
+            request.query_id.unwrap()
+        });
+        let client = APIClient::new(&build_dsn(port, 2, "presign=off"), None)
+            .await
+            .unwrap();
+        client.set_last_query_id(Some("previous-id".to_owned()));
+        let error = client
+            .query_all("INSERT INTO t VALUES (1)", None)
+            .await
+            .err()
+            .unwrap();
+        let sent_id = server.await.unwrap();
+        assert_eq!(error.attempts(), 2);
+        assert_eq!(error.sql_state(), expected, "{error}");
+        assert_eq!(error.query_id(), Some(sent_id.as_str()));
+        let last_id = if expected == "08007" {
+            sent_id.as_str()
+        } else {
+            "previous-id"
+        };
+        assert_eq!(client.last_query_id().as_deref(), Some(last_id));
+    }
 }
 
 #[tokio::test]
@@ -452,12 +470,10 @@ async fn login_not_found_is_an_error() {
         .expect("a missing login endpoint should fail the connection");
     assert_eq!(err.status_code().unwrap().as_u16(), 404);
     assert!(matches!(
-        err,
-        Error::WithContext {
-            request_kind: Some(lake_client::RequestKind::Login),
-            ..
-        }
+        err.request_kind(),
+        Some(lake_client::RequestKind::Login)
     ));
+    assert_eq!(err.attempts(), 1);
     assert_eq!(requests.lock().unwrap().len(), 1);
     server.abort();
 }
@@ -535,7 +551,8 @@ async fn basic_auth_does_not_use_or_refresh_session_tokens() {
     let response = client.query_all("select 42", None).await.unwrap();
     assert_eq!(response.data, vec![vec![Some("42".to_string())]]);
     let error = client.query_all("select 1", None).await.err().unwrap();
-    assert!(matches!(error, Error::AuthFailure(ec) if ec.code == 5101));
+    assert_eq!(error.code(), Some(5101));
+    assert_eq!(error.sql_state(), "28000");
     client.close().await;
 
     let requests = requests.lock().unwrap();
@@ -611,10 +628,8 @@ async fn retry_401_auth_reload_stops_at_max_retries() {
         Err(err) => err,
     };
 
-    match err {
-        Error::AuthFailure(ec) => assert_eq!(ec.code, 3900),
-        other => panic!("expected AuthFailure, got {other}"),
-    }
+    assert_eq!(err.code(), Some(3900));
+    assert_eq!(err.attempts(), retry_count);
     assert_eq!(requests.lock().unwrap().len(), retry_count as usize);
 
     server.abort();
@@ -641,14 +656,13 @@ async fn start_query_404_keeps_logic_error() {
         Ok(_) => panic!("expected logic error"),
         Err(err) => err,
     };
-    match err {
-        Error::Logic(status, ec) => {
-            assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-            assert_eq!(ec.code, 2001);
-            assert_eq!(ec.message, "route /v1/query not found");
-        }
-        other => panic!("expected Logic(404), got {other}"),
-    }
+    assert_eq!(err.status_code(), Some(reqwest::StatusCode::NOT_FOUND));
+    assert_eq!(err.code(), Some(2001));
+    assert_eq!(
+        err.server_error().unwrap().message,
+        "route /v1/query not found"
+    );
+    assert_eq!(err.attempts(), 1);
 
     server.abort();
 }
@@ -684,10 +698,10 @@ async fn query_page_404_maps_to_query_not_found() {
         Ok(_) => panic!("expected QueryNotFound"),
         Err(err) => err,
     };
-    match err {
-        Error::QueryNotFound(msg) => assert_eq!(msg, "query no longer exists"),
-        other => panic!("expected QueryNotFound, got {other}"),
-    }
+    assert_eq!(err.sql_state(), "55000");
+    assert_eq!(err.code(), Some(1003));
+    assert_eq!(err.query_id(), Some("query-id"));
+    assert_eq!(err.attempts(), 1);
 
     server.abort();
 }
@@ -707,7 +721,7 @@ async fn query_page_rejects_cross_origin_before_sending_credentials() {
         format!("https://127.0.0.1:{port}/page"),
     ] {
         let result = client.query_page("q", &uri, &None).await;
-        assert!(matches!(result, Err(Error::BadArgument(_))));
+        assert!(matches!(result, Err(ref error) if error.sql_state() == "22023"));
     }
     assert!(requests.lock().unwrap().is_empty());
     client.query_page("q", "/page", &None).await.unwrap();

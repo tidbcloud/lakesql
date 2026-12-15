@@ -19,6 +19,7 @@ mod error;
 mod error_code;
 mod global_cookie_store;
 mod login;
+mod mask;
 mod pages;
 mod presign;
 mod request;
@@ -31,11 +32,13 @@ mod stage;
 
 pub mod schema;
 mod settings;
+pub mod sql_state;
 
 pub use auth::SensitiveString;
 pub use client::APIClient;
-pub use error::Error;
-pub use error::RequestKind;
+pub use error::{Error, ErrorKind, FromValueError, RequestError, RequestKind};
+pub use error_code::{ErrorCode, ErrorOrigin};
+pub use mask::mask_secrets;
 pub use pages::Page;
 pub use pages::Pages;
 pub use presign::presign_upload_to_stage;
