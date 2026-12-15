@@ -35,12 +35,17 @@ export declare class Client {
 export declare class Connection {
   /** Get the connection information. */
   info(): Promise<ConnectionInfo>
-  /** Get the version. */
+  /** Get the databend version. */
   version(): Promise<string>
   formatSql(sql: string, params?: any | undefined | null): string
   /** Get the last executed query ID */
   lastQueryId(): string | null
-  /** Kill a running query by its query ID */
+  /**
+   * Kill a running query by its query ID.
+   *
+   * Queries started by this connection are cancelled through their own query
+   * session; any other ID runs `KILL QUERY` (own queries, or any with SUPER).
+   */
   killQuery(queryId: string): Promise<void>
   /** Execute a SQL query, return the number of affected rows. */
   exec(sql: string, params?: any | undefined | null): Promise<number>
