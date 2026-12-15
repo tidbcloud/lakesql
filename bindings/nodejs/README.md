@@ -65,6 +65,13 @@ await finished(stream);
 await conn.close();
 ```
 
+### Date parameters
+
+Positional and named `Date` parameters bind as UTC timestamps with an explicit
+`+00:00` offset and millisecond precision. Invalid dates are rejected. For a
+calendar date, a wall clock, or an original offset not stored by JavaScript
+`Date`, pass a string instead. Strings are not reformatted.
+
 ### Query ID tracking
 
 On a REST connection, `conn.lastQueryId()` is synchronous. Once the driver

@@ -312,6 +312,10 @@ def _(context):
             {"a": 3},
         ],
     ]
+    values[0][5] = date(2011, 3, 6)
+    values[0][6] = datetime(
+        2011, 3, 6, 11, 50, tzinfo=timezone(timedelta(hours=5, minutes=30))
+    )
     count = context.cursor.executemany("INSERT INTO test VALUES", values)
     assert count == 3, f"count: {count}"
     assert context.cursor.rowcount == 3

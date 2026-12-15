@@ -17,7 +17,7 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 
 use crate::types::{ConnectionInfo, DriverError, Row, RowIterator, ServerStats, VERSION};
-use crate::utils::{to_sql_params, wait_for_future};
+use crate::utils::{temporal_text, to_sql_params, wait_for_future};
 use lake_driver::{LoadMethod, RowWithStats, SchemaRef};
 use pyo3::exceptions::{PyAttributeError, PyException, PyStopIteration};
 use pyo3::types::{PyList, PyTuple};
@@ -83,14 +83,14 @@ impl BlockingLakeConnection {
         params: Option<Bound<PyAny>>,
     ) -> PyResult<String> {
         let this = self.0.clone();
-        let params = to_sql_params(params);
+        let params = to_sql_params(params)?;
         Ok(this.format_sql(&sql, params))
     }
 
     #[pyo3(signature = (sql, params=None))]
     pub fn exec(&self, py: Python, sql: String, params: Option<Bound<PyAny>>) -> PyResult<i64> {
         let this = self.0.clone();
-        let params = to_sql_params(params);
+        let params = to_sql_params(params)?;
         let ret = wait_for_future(py, async move {
             if params.is_empty() {
                 this.exec(&sql).await.map_err(DriverError::new)
@@ -109,7 +109,7 @@ impl BlockingLakeConnection {
         params: Option<Bound<PyAny>>,
     ) -> PyResult<Option<Row>> {
         let this = self.0.clone();
-        let params = to_sql_params(params);
+        let params = to_sql_params(params)?;
         let ret = wait_for_future(py, async move {
             if params.is_empty() {
                 this.query_row(&sql).await.map_err(DriverError::new)
@@ -132,7 +132,7 @@ impl BlockingLakeConnection {
         params: Option<Bound<PyAny>>,
     ) -> PyResult<Vec<Row>> {
         let this = self.0.clone();
-        let params = to_sql_params(params);
+        let params = to_sql_params(params)?;
         let rows = wait_for_future(py, async move {
             if params.is_empty() {
                 this.query_all(&sql).await.map_err(DriverError::new)
@@ -155,7 +155,7 @@ impl BlockingLakeConnection {
         params: Option<Bound<PyAny>>,
     ) -> PyResult<RowIterator> {
         let this = self.0.clone();
-        let params = to_sql_params(params);
+        let params = to_sql_params(params)?;
         let it = wait_for_future(py, async {
             if params.is_empty() {
                 this.query_iter(&sql).await.map_err(DriverError::new)
@@ -379,7 +379,7 @@ impl BlockingLakeCursor {
         let cursor_stats = self.stats.clone();
         // fetch first row after execute
         // then we could finish the query directly if there's no result
-        let params = to_sql_params(params);
+        let params = to_sql_params(params)?;
         let (rowcount_mode, first, rows) = wait_for_future(py, async move {
             let query = conn.query(&operation);
             let rowcount_mode = if query.is_dml() {
@@ -544,6 +544,9 @@ fn to_csv_field(v: Bound<PyAny>) -> PyResult<String> {
             } else if let Ok(v) = v.extract::<f64>() {
                 Ok(v.to_string())
             } else {
+                if let Some(text) = temporal_text(v)? {
+                    return Ok(text);
+                }
                 // Try to convert dict-like objects to JSON string
                 if let Ok(dict) = v.cast::<pyo3::types::PyDict>() {
                     // Convert Python dict to JSON string
