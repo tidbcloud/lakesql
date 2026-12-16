@@ -65,7 +65,7 @@ conn.close().await
 
 ```rust
 // Simple query
-let row = conn.query_row("SELECT * FROM books").await.unwrap();
+let row = conn.query("SELECT * FROM books").one().await.unwrap();
 let (title, author, date): (String, String, chrono::NaiveDate) = row.unwrap().try_into().unwrap();
 println!("{} {} {}", title, author, date);
 
@@ -307,7 +307,7 @@ INSERT INTO example VALUES ('{"a": 1, "b": "hello"}');
 ```
 
 ```rust
-let row = conn.query_row("SELECT * FROM example LIMIT 1").await.unwrap();
+let row = conn.query("SELECT * FROM example LIMIT 1").one().await.unwrap();
 let (data,): (String,) = row.unwrap().try_into().unwrap();
 let value: serde_json::Value = serde_json::from_str(&data).unwrap();
 println!("{:?}", value);
@@ -337,10 +337,14 @@ read fields, or use `SELECT ?fields`.
 conn.exec("INSERT INTO test VALUES (?)", params![1]).await?;
 conn.query_all("SELECT * FROM test WHERE id = ?", params![1]).await?;
 
-// New Builder API (recommended)
+// Builder API
 conn.exec("INSERT INTO test VALUES (?)").bind(params![1]).await?;
 conn.query("SELECT * FROM test WHERE id = ?").bind(params![1]).all().await?;
-
-// Or use direct methods (compatible)
-conn.query_all("SELECT * FROM test").await?;
 ```
+
+Replace `conn.query_row(sql)`, `conn.query_all(sql)`, `conn.query_iter(sql)`,
+`conn.query_iter_ext(sql)` with `conn.query(sql).one()`, `.all()`, `.iter()`,
+and `.iter_ext()`, respectively. `IConnection` and `Connection::inner()` have
+been removed, and `RestAPIConnection` is now internal. Obtain a `Connection`
+via `Client::get_conn()` and use it directly. For example, use
+`conn.query(sql).iter().await?` instead of `conn.inner().query_iter(sql).await?`.
