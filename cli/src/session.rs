@@ -31,7 +31,7 @@ use anyhow::anyhow;
 use anyhow::Result;
 use async_recursion::async_recursion;
 use chrono::{DateTime, Utc};
-use databend_common_ast::parser::all_reserved_keywords;
+use databend_common_ast::parser::token::TokenKind;
 use lake_driver::{Client, Connection, FromRow, LoadMethod, ServerStats};
 use log::error;
 use once_cell::sync::Lazy;
@@ -41,12 +41,30 @@ use rustyline::history::DefaultHistory;
 use rustyline::{CompletionType, Editor};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use strum::IntoEnumIterator;
 use tokio::fs::{remove_file, File};
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 use tokio_stream::StreamExt;
 
 static PROMPT_SQL: &str = "select name, 'f' as type from system.functions union all select name, 'd' as type from system.databases union all select name, 't' as type from system.tables union all select name, 'c' as type from system.columns limit 10000";
+
+fn completion_keywords() -> impl Iterator<Item = String> {
+    // Statements such as SHOW and INSERT are keywords but not reserved identifiers.
+    TokenKind::iter()
+        .filter(TokenKind::is_keyword)
+        .map(|token| format!("{token:?}").to_ascii_lowercase())
+        .chain(std::iter::once("gendata".to_owned()))
+}
+
+#[test]
+fn completion_includes_non_reserved_statements_and_gendata() {
+    let keywords = completion_keywords().collect::<std::collections::HashSet<_>>();
+    for word in ["show", "insert", "explain", "gendata"] {
+        assert!(keywords.contains(word), "missing completion: {word}");
+    }
+    assert!(!keywords.contains("literalstring"));
+}
 
 static VERSION_SHORT: Lazy<String> = Lazy::new(|| {
     let version = option_env!("CARGO_PKG_VERSION").unwrap_or("unknown");
@@ -109,11 +127,9 @@ impl Session {
             let db = config.open()?;
             // ast keywords
             {
-                let mut keywords = all_reserved_keywords();
-                keywords.push("GENDATA".to_string());
                 let mut batch = sled::Batch::default();
-                for word in keywords {
-                    batch.insert(word.to_ascii_lowercase().as_str(), "k")
+                for word in completion_keywords() {
+                    batch.insert(word.as_str(), "k");
                 }
                 db.apply_batch(batch)?;
             }
