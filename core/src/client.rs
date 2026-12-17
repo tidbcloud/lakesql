@@ -60,6 +60,7 @@ use tokio_util::io::ReaderStream;
 use url::Url;
 
 const HEADER_QUERY_ID: &str = "X-DATABEND-QUERY-ID";
+const HEADER_QUERY_ATTEMPT: &str = "X-DATABEND-QUERY-ATTEMPT";
 const HEADER_TENANT: &str = "X-DATABEND-TENANT";
 const HEADER_STICKY_NODE: &str = "X-DATABEND-STICKY-NODE";
 const HEADER_WAREHOUSE: &str = "X-DATABEND-WAREHOUSE";
@@ -1365,7 +1366,26 @@ impl APIClient {
                 .try_clone()
                 .ok_or_else(|| Error::bad_argument("request not cloneable".to_string()))
         };
+        // QueryKill here submits detached KILL SQL, not the /kill endpoint.
+        let is_submission = matches!(
+            request_kind,
+            RequestKind::QueryStart | RequestKind::QueryKill
+        );
+        let is_page = matches!(request_kind, RequestKind::QueryPage)
+            && !request.url().path().ends_with("/final");
         loop {
+            if is_submission || is_page {
+                // Reuse zero only if no earlier submission could have run.
+                // Page and state GETs count every resend of this request.
+                let attempt = if is_submission && !maybe_sent {
+                    0
+                } else {
+                    retries
+                };
+                request
+                    .headers_mut()
+                    .insert(HEADER_QUERY_ATTEMPT, HeaderValue::from(attempt));
+            }
             let req = clone_request(&request).map_err(|e| {
                 Self::request_error(e, request_kind.clone(), query_id.as_deref(), retries)
             })?;
