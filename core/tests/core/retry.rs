@@ -29,6 +29,7 @@ struct RecordedRequest {
     path: String,
     authorization: Option<String>,
     query_id: Option<String>,
+    query_attempt: Option<String>,
     accept: Option<String>,
 }
 
@@ -197,6 +198,7 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
     let mut content_length = 0usize;
     let mut authorization = None;
     let mut query_id = None;
+    let mut query_attempt = None;
     let mut accept = None;
 
     for line in lines {
@@ -212,6 +214,7 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
             "content-length" => content_length = value.parse::<usize>().unwrap_or(0),
             "authorization" => authorization = Some(value),
             "x-databend-query-id" => query_id = Some(value),
+            "x-databend-query-attempt" => assert!(query_attempt.replace(value).is_none()),
             "accept" => accept = Some(value),
             _ => {}
         }
@@ -228,6 +231,7 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
         path,
         authorization,
         query_id,
+        query_attempt,
         accept,
     })
 }
@@ -291,7 +295,12 @@ async fn retry_503_then_success() {
     let result = client.query_all("select 42", None).await.unwrap();
 
     assert_eq!(result.data, vec![vec![Some("42".to_string())]]);
-    assert_eq!(requests.lock().unwrap().len(), 2);
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].query_id.as_deref().is_some_and(|id| !id.is_empty()));
+    assert_eq!(sent[0].query_id, sent[1].query_id);
+    assert_eq!(sent[0].query_attempt.as_deref(), Some("0"));
+    assert_eq!(sent[1].query_attempt.as_deref(), Some("1"));
 
     server.abort();
 }
@@ -479,6 +488,47 @@ async fn login_not_found_is_an_error() {
 }
 
 #[tokio::test]
+async fn page_attempt_resets_after_a_retry() {
+    let handler: Arc<ResponseHandler> = Arc::new(|idx, req| {
+        let page = "/v1/query/query-id/page/1";
+        let next = "/v1/query/query-id/page/2";
+        match idx {
+            0 => (
+                200,
+                "application/json",
+                query_response_with_next_uri("first", page),
+            ),
+            1 if req.path == page => (401, "application/json", unauthorized_json_body()),
+            2 if req.path == page => (
+                200,
+                "application/json",
+                query_response_with_next_uri("middle", next),
+            ),
+            3 if req.path == next => (200, "application/json", ok_query_response("last")),
+            _ => panic!("unexpected request: {req:?}"),
+        }
+    });
+    let (port, requests, server) = spawn_test_server(handler);
+    let token_file = create_temp_token_file("test-token");
+    let dsn = build_dsn(
+        port,
+        2,
+        &format!("access_token_file={}", token_file.display()),
+    );
+    let client = APIClient::new(&dsn, None).await.unwrap();
+    client.query_all("SELECT 1", None).await.unwrap();
+    server.abort();
+    std::fs::remove_file(token_file).unwrap();
+    let sent = requests.lock().unwrap();
+    assert_eq!(
+        sent.iter()
+            .map(|r| r.query_attempt.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("0"), Some("0"), Some("1"), Some("0")]
+    );
+}
+
+#[tokio::test]
 async fn pagination_keeps_the_requested_result_format_with_login_disabled() {
     let page_uri = "/v1/query/query-id/page/1";
     let handler: Arc<ResponseHandler> = Arc::new(move |idx, req| {
@@ -600,7 +650,10 @@ async fn retry_401_with_access_token_file_reload_then_success() {
     let result = client.query_all("select 'reloaded'", None).await.unwrap();
 
     assert_eq!(result.data, vec![vec![Some("reloaded".to_string())]]);
-    assert_eq!(requests.lock().unwrap().len(), 2);
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].query_id, sent[1].query_id);
+    assert!(sent.iter().all(|r| r.query_attempt.as_deref() == Some("0")));
 
     server.abort();
     let _ = std::fs::remove_file(&token_file);
