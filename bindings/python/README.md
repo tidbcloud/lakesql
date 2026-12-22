@@ -115,6 +115,14 @@ Naive datetimes bind without a timezone; aware datetimes include their UTC
 _offset_ at that instant. For example, a datetime at noon in UTC+05:30 binds
 as `2025-01-01 12:00:00.000000+05:30`. String inputs are not reformatted.
 
+### Parameter validation
+
+For SQL the driver can parse, missing, unused or mixed parameters raise
+SQLSTATE `22023` before submission, even with server-side binding enabled.
+Pass only the keys referenced by the statement and use one placeholder style
+per query. For example, pass `{"id": 1}` to `query_row("SELECT :id", ...)`,
+not a shared dictionary with extra keys. Omit `params` for SQL without placeholders.
+
 ### First row and non-finite numbers
 
 `query_row()` returns the first row or `None` for an empty result. It releases
