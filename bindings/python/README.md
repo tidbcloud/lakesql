@@ -115,6 +115,13 @@ Naive datetimes bind without a timezone; aware datetimes include their UTC
 _offset_ at that instant. For example, a datetime at noon in UTC+05:30 binds
 as `2025-01-01 12:00:00.000000+05:30`. String inputs are not reformatted.
 
+### First row and non-finite numbers
+
+`query_row()` returns the first row or `None` for an empty result. It releases
+remaining pages, so consume the full result to observe errors on later pages.
+Non-finite numbers bind as the strings `NaN`, `inf` and `-inf`, not SQL `NULL`.
+Use `SELECT ?::DOUBLE` to request a floating-point result.
+
 ### Query ID tracking and query management
 
 On a REST connection, `conn.last_query_id()` can return the generated ID while

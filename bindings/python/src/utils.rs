@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use lake_driver::Params;
+use lake_driver::{Param, Params};
 use pyo3::exceptions::PyAttributeError;
 use pyo3::types::{PyDate, PyDateTime, PyTuple};
 use pyo3::{
@@ -37,27 +37,24 @@ where
     py.detach(|| RUNTIME.block_on(f))
 }
 
-pub(crate) fn to_sql_params(v: Option<Bound<PyAny>>) -> PyResult<Params> {
-    Ok(match v {
-        Some(v) => {
-            if let Ok(v) = v.cast::<PyDict>() {
-                let mut params = HashMap::new();
-                for (k, v) in v.iter() {
-                    let k = k.extract::<String>()?;
-                    let v = py_to_json(v)?;
-                    params.insert(k, v);
-                }
-                Params::NamedParams(params)
-            } else if let Ok(v) = v.cast::<PyList>() {
-                Params::QuestionParams(v.iter().map(py_to_json).collect::<PyResult<_>>()?)
-            } else if let Ok(v) = v.cast::<PyTuple>() {
-                Params::QuestionParams(v.iter().map(py_to_json).collect::<PyResult<_>>()?)
-            } else {
-                Params::QuestionParams(vec![py_to_json(v)?])
-            }
+pub(crate) fn to_sql_params(v: Option<Bound<PyAny>>) -> PyResult<Option<Params>> {
+    let Some(v) = v else { return Ok(None) };
+    let params = if let Ok(v) = v.cast::<PyDict>() {
+        let mut params = HashMap::new();
+        for (k, v) in v.iter() {
+            let k = k.extract::<String>()?;
+            let v = py_to_json(v)?;
+            params.insert(k, v);
         }
-        None => Params::default(),
-    })
+        Params::named(params)
+    } else if let Ok(v) = v.cast::<PyList>() {
+        Params::positional(v.iter().map(py_to_json).collect::<PyResult<_>>()?)
+    } else if let Ok(v) = v.cast::<PyTuple>() {
+        Params::positional(v.iter().map(py_to_json).collect::<PyResult<_>>()?)
+    } else {
+        Params::positional(vec![py_to_json(v)?])
+    };
+    Ok((!params.is_empty()).then_some(params))
 }
 
 // datetime subclasses date. Let Python resolve the offset (including DST fold)
@@ -87,7 +84,7 @@ fn py_to_json(v: Bound<PyAny>) -> PyResult<serde_json::Value> {
         return Ok(serde_json::json!(v));
     }
     if let Ok(v) = v.extract::<f64>() {
-        return Ok(serde_json::json!(v));
+        return Ok(v.as_json_value());
     }
     if let Ok(v) = v.extract::<String>() {
         return Ok(serde_json::Value::String(v));

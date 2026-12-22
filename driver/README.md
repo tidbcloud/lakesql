@@ -65,14 +65,14 @@ conn.close().await
 
 ```rust
 // Simple query
-let row = conn.query("SELECT * FROM books").one().await.unwrap();
+let row = conn.query("SELECT * FROM books").first().await.unwrap();
 let (title, author, date): (String, String, chrono::NaiveDate) = row.unwrap().try_into().unwrap();
 println!("{} {} {}", title, author, date);
 
 // Using Builder pattern for better flexibility
 let row = conn.query("SELECT * FROM books WHERE title = ?")
     .bind(params!["The Little Prince"])
-    .one()
+    .first()
     .await.unwrap();
 ```
 
@@ -96,26 +96,46 @@ while let Some(row) = iter.next().await {
 
 ### Parameter Bindings
 
+Use one placeholder style per statement: `?`, `$1` through `$n`, or `:name`.
+Supply exactly the referenced parameters. Named and numbered placeholders may
+repeat. Missing, unused or mixed parameters return SQLSTATE `22023` before
+submission when the driver can parse the SQL. With nonempty positional parameters,
+`$n` binds on the client. With named or empty parameters, `$n` is preserved as a
+column reference, so `SELECT $1 FROM @s WHERE $1 > :min` binds only `:min`.
+For SQL the local parser cannot recognize, native binding forwards the original
+SQL and parameters to the server; client-side binding and `format_sql` fail.
+Queries without `.bind()` do not require local parsing.
+
+`Params` is opaque. Use tuples, `params!`, `Params::positional(values)` or
+`Params::named(map)`. Custom `Param` implementations supply `as_json_value()`;
+the driver renders SQL literals. Both `params.replace(sql)?` and
+`conn.format_sql(sql, params)?` now return `Result<String>`.
+
+Non-finite floats bind as the strings `NaN`, `inf`, and `-inf` because JSON
+cannot represent them as numbers. A `FLOAT` or `DOUBLE` column converts them
+on insert. `SELECT ?` returns a string for these values; use `SELECT ?::DOUBLE`
+for a floating-point result. `None` still binds as SQL `NULL`.
+
 The driver supports multiple parameter binding styles:
 
 ```rust
 // Positional parameters (PostgreSQL style)
 let row = conn.query("SELECT $1, $2, $3, $4")
     .bind((3, false, 4, "55"))
-    .one()
+    .first()
     .await.unwrap();
 
 // Named parameters
 let params = params! {a => 3, b => false, c => 4, d => "55"};
 let row = conn.query("SELECT :a, :b, :c, :d")
     .bind(params)
-    .one()
+    .first()
     .await.unwrap();
 
 // Question mark placeholders  
 let row = conn.query("SELECT ?, ?, ?, ?")
     .bind((3, false, 4, "55"))
-    .one()
+    .first()
     .await.unwrap();
 
 // Insert with parameters
@@ -133,17 +153,18 @@ The driver provides a flexible Builder pattern for complex queries:
 conn.exec("CREATE TABLE test (id INT)").await?;
 
 // Conditional parameter binding
-let mut query = conn.query("SELECT * FROM books");
-if let Some(author_filter) = author_name {
-    query = query.bind(params![author_filter]);
-}
+let query = if let Some(author_filter) = author_name {
+    conn.query("SELECT * FROM books WHERE author = ?").bind((author_filter,))
+} else {
+    conn.query("SELECT * FROM books")
+};
 let books = query.all().await?;
 
 // Different execution modes
-let single_book = conn.query("SELECT * FROM books LIMIT 1").one().await?;
+let single_book = conn.query("SELECT * FROM books LIMIT 1").first().await?;
 let all_books = conn.query("SELECT * FROM books").all().await?;
 let book_stream = conn.query("SELECT * FROM books").iter().await?;
-let book_stats = conn.query("SELECT COUNT(*) FROM books").iter_ext().await?;
+let book_stats = conn.query("SELECT COUNT(*) FROM books").iter_with_stats().await?;
 ```
 
 ### ORM Support
@@ -164,9 +185,12 @@ columns are ignored.
 
 Inserts write every field that is not marked `skip_write` or `skip`, in
 declaration order. For nullable fields such as `Option<String>`, `None` is
-written as SQL `NULL`. `insert.write()` rejects rows containing `NaN` or
-infinity before buffering them. Rows are written when `insert.end()` is
-awaited. The table name passed to `insert` may be qualified (`db.table`) or
+written as SQL `NULL`. Non-finite floats bind as strings even in nested values.
+A `VARIANT` object retains those strings. Prefer server-side binding for
+`ARRAY(DOUBLE)`: client-side binding can fail to infer a common type for mixed
+arrays such as `[0.5, NaN]`.
+
+Rows are written when `insert.end()` is awaited. The table name passed to `insert` may be qualified (`db.table`) or
 quoted, but must be a table name only; anything else is rejected. The driver
 uses the Databend PostgreSQL dialect for local validation. Double a backtick
 inside a backtick-quoted name, e.g. ``` db.`has``tick` ```.
@@ -197,17 +221,23 @@ struct Book {
 }
 
 // `?fields` expands to the columns Book reads, including publication_date.
-let cursor = conn.query_as::<Book>("SELECT ?fields FROM books WHERE author = ?")
+let books = conn.query_as::<Book>("SELECT ?fields FROM books WHERE author = ?")
     .bind(params!["Antoine de Saint-Exupéry"])
+    .all()
     .await?;
 
-let books = cursor.fetch_all().await?;
-for book in books {
-    println!("{:?}", book);
+let first: Option<Book> = conn.query_as::<Book>("SELECT ?fields FROM books ORDER BY title")
+    .first()
+    .await?;
+
+use tokio_stream::StreamExt;
+let mut rows = conn.query_as::<Book>("SELECT ?fields FROM books").iter().await?;
+while let Some(book) = rows.next().await {
+    println!("{:?}", book?);
 }
 
 // Insert typed objects
-let mut insert = conn.insert::<Book>("books").await?;
+let mut insert = conn.insert::<Book>("books")?;
 insert.write(&Book {
     title: "New Book".to_string(),
     author: "New Author".to_string(),
@@ -320,7 +350,7 @@ INSERT INTO example VALUES ('{"a": 1, "b": "hello"}');
 ```
 
 ```rust
-let row = conn.query("SELECT * FROM example LIMIT 1").one().await.unwrap();
+let row = conn.query("SELECT * FROM example LIMIT 1").first().await.unwrap();
 let (data,): (String,) = row.unwrap().try_into().unwrap();
 let value: serde_json::Value = serde_json::from_str(&data).unwrap();
 println!("{:?}", value);
@@ -336,8 +366,8 @@ If you're upgrading from an older version, here's how to migrate:
 | `#[derive(serde_bend)]` and `RowORM` | `FromRow` for reads, `ToRow` for writes, or both |
 | `#[serde_bend(rename = "...")]` | `#[row(rename = "...")]` |
 | `skip_deserializing` / `skip_serializing` | `#[row(skip_read)]` / `#[row(skip_write)]` |
-| `conn.query(sql).cursor_as::<T>()` | `conn.query_as::<T>(sql)` |
-| `QueryCursor::next()` | `QueryCursor::fetch()` |
+| `conn.query(sql).cursor_as::<T>()` | `conn.query_as::<T>(sql).iter()` |
+| `QueryCursor::fetch()` | `rows.next().await.transpose()?` |
 | `T::field_names()` | `<T as FromRow>::query_field_names()` or `<T as ToRow>::insert_field_names()` |
 | `Row::from_vec(schema, values)` | `Row::new(schema, values)` |
 
@@ -356,8 +386,21 @@ conn.query("SELECT * FROM test WHERE id = ?").bind(params![1]).all().await?;
 ```
 
 Replace `conn.query_row(sql)`, `conn.query_all(sql)`, `conn.query_iter(sql)`,
-`conn.query_iter_ext(sql)` with `conn.query(sql).one()`, `.all()`, `.iter()`,
-and `.iter_ext()`, respectively. `IConnection` and `Connection::inner()` have
+`conn.query_iter_ext(sql)` with `conn.query(sql).first()`, `.all()`, `.iter()`,
+and `.iter_with_stats()`, respectively. `IConnection` and `Connection::inner()` have
 been removed, and `RestAPIConnection` is now internal. Obtain a `Connection`
 via `Client::get_conn()` and use it directly. For example, use
 `conn.query(sql).iter().await?` instead of `conn.inner().query_iter(sql).await?`.
+
+Replace `.one()` with `.first()`. It returns `None` for an empty result and
+stops at the first row, so errors on later pages may go unnoticed. Use `.all()`
+or consume `.iter()` to completion if you need to observe those errors.
+
+Import `ConnectionInfo`, `Reader`, `QueryBuilder`, `ExecBuilder`, `RowIterator`
+and `RowStatsIterator` from `lake_driver`. The `conn` and `rest_api` modules
+are private. Both typed and untyped queries use `.first()`, `.all()` or `.iter()`.
+For progress events, replace `.iter_ext()` with `.iter_with_stats()`. Discard
+progress with `stream.filter_rows()` without awaiting it. Closing a stream
+preserves its metadata and all later calls to `next()` return `None`.
+
+Construct inserts with `conn.insert::<Book>("books")?` without `.await`.

@@ -23,6 +23,7 @@ build:
 
 test:
 	cargo test --all --all-features --lib -- --nocapture
+	cargo test -p lake-driver --all-features --test public_api
 
 integration:
 	make -C tests

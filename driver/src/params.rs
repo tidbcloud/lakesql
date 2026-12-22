@@ -21,23 +21,21 @@ use lake_driver_core::error::{Error, Result};
 
 pub trait Param: Debug {
     fn as_json_value(&self) -> serde_json::Value;
-
-    fn as_sql_string(&self) -> String {
-        json_value_to_sql_string(&self.as_json_value())
-    }
 }
 
+/// Parameters for one statement. Construct with `params!`, a tuple, or JSON.
 #[derive(Debug)]
-pub enum Params {
-    // ?, ?
-    QuestionParams(Vec<serde_json::Value>),
-    // :name, :age
-    NamedParams(HashMap<String, serde_json::Value>),
+pub struct Params(ParamsInner);
+
+#[derive(Debug)]
+enum ParamsInner {
+    Positional(Vec<serde_json::Value>),
+    Named(HashMap<String, serde_json::Value>),
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Params::QuestionParams(vec![])
+        Self::positional(Vec::new())
     }
 }
 
@@ -68,10 +66,18 @@ fn quote_sql_string(value: &str) -> String {
 }
 
 impl Params {
+    pub fn positional(values: Vec<serde_json::Value>) -> Self {
+        Self(ParamsInner::Positional(values))
+    }
+
+    pub fn named(values: HashMap<String, serde_json::Value>) -> Self {
+        Self(ParamsInner::Named(values))
+    }
+
     pub fn len(&self) -> usize {
-        match self {
-            Params::QuestionParams(vec) => vec.len(),
-            Params::NamedParams(map) => map.len(),
+        match &self.0 {
+            ParamsInner::Positional(vec) => vec.len(),
+            ParamsInner::Named(map) => map.len(),
         }
     }
 
@@ -79,20 +85,24 @@ impl Params {
         self.len() == 0
     }
 
+    pub(crate) fn has_positional_values(&self) -> bool {
+        matches!(&self.0, ParamsInner::Positional(values) if !values.is_empty())
+    }
+
     // index based from 1
     pub fn get_by_index(&self, index: usize) -> Option<&serde_json::Value> {
         if index == 0 {
             return None;
         }
-        match self {
-            Params::QuestionParams(vec) => vec.get(index - 1),
+        match &self.0 {
+            ParamsInner::Positional(vec) => vec.get(index - 1),
             _ => None,
         }
     }
 
     pub fn get_by_name(&self, name: &str) -> Option<&serde_json::Value> {
-        match self {
-            Params::NamedParams(map) => map.get(name),
+        match &self.0 {
+            ParamsInner::Named(map) => map.get(name),
             _ => None,
         }
     }
@@ -100,27 +110,28 @@ impl Params {
     /// Merge parameters of the same binding style.
     ///
     /// Returns an invalid-argument error (SQLSTATE `22023`) when the two
-    /// params use different binding styles (`QuestionParams` vs
-    /// `NamedParams`); previously this panicked.
+    /// params use different binding styles.
     pub fn try_merge(&mut self, other: Params) -> Result<()> {
-        match (self, other) {
-            (Params::QuestionParams(vec1), Params::QuestionParams(vec2)) => vec1.extend(vec2),
-            (Params::NamedParams(map1), Params::NamedParams(map2)) => map1.extend(map2),
-            _ => {
-                return Err(Error::bad_argument(
-                    "Cannot merge QuestionParams with NamedParams".to_string(),
-                ));
+        match (&mut self.0, other.0) {
+            (ParamsInner::Positional(vec1), ParamsInner::Positional(vec2)) => {
+                vec1.extend(vec2);
+                Ok(())
             }
+            (ParamsInner::Named(map1), ParamsInner::Named(map2)) => {
+                map1.extend(map2);
+                Ok(())
+            }
+            _ => Err(Error::bad_argument(
+                "Cannot merge positional and named parameters",
+            )),
         }
-        Ok(())
     }
 
     /// Convert params to a JSON value suitable for server-side parameter binding.
-    /// `QuestionParams` → `Value::Array`, `NamedParams` → `Value::Object`.
     pub fn to_json_value(&self) -> serde_json::Value {
-        match self {
-            Params::QuestionParams(vec) => serde_json::Value::Array(vec.clone()),
-            Params::NamedParams(map) => {
+        match &self.0 {
+            ParamsInner::Positional(vec) => serde_json::Value::Array(vec.clone()),
+            ParamsInner::Named(map) => {
                 let obj: serde_json::Map<String, serde_json::Value> =
                     map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 serde_json::Value::Object(obj)
@@ -128,27 +139,9 @@ impl Params {
         }
     }
 
-    pub fn replace(&self, sql: &str) -> String {
-        if self.is_empty() {
-            return sql.to_string();
-        }
-        let statement = parse_statement(sql);
-        self.replace_with_statement(sql, statement.as_ref())
-    }
-
-    pub(crate) fn replace_with_statement(
-        &self,
-        sql: &str,
-        statement: Option<&Statement>,
-    ) -> String {
-        if self.is_empty() {
-            return sql.to_string();
-        }
-        let Some(statement) = statement else {
-            return sql.to_string();
-        };
-        let mut visitor = super::placeholder::PlaceholderVisitor::new();
-        visitor.replace_sql(self, statement, sql)
+    /// Render a complete client-side binding or return SQLSTATE `22023`.
+    pub fn replace(&self, sql: &str) -> Result<String> {
+        crate::placeholder::Bindings::new(parse_statement(sql).as_ref(), self)?.render(sql)
     }
 }
 
@@ -170,7 +163,7 @@ macro_rules! impl_param_for_json_number {
     )*)
 }
 
-impl_param_for_json_number! { i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64 }
+impl_param_for_json_number! { i8 i16 i32 i64 isize u8 u16 u32 u64 usize }
 
 // i128/u128 cannot be represented in JSON numbers, store as string
 impl Param for i128 {
@@ -195,8 +188,8 @@ impl Param for u128 {
     }
 }
 
-// Keep ordinary binds and ToRow inserts on the same temporal encoder.
-macro_rules! impl_temporal_param {
+// Keep ordinary binds and ToRow inserts on the same encoder.
+macro_rules! impl_param_via_value {
     ($($ty:ty),+ $(,)?) => {$(
         impl Param for $ty {
             fn as_json_value(&self) -> serde_json::Value {
@@ -206,7 +199,9 @@ macro_rules! impl_temporal_param {
     )+};
 }
 
-impl_temporal_param!(
+impl_param_via_value!(
+    f32,
+    f64,
     chrono::NaiveDate,
     chrono::NaiveDateTime,
     chrono::DateTime<chrono::Utc>,
@@ -256,10 +251,12 @@ impl Param for serde_json::Value {
     }
 }
 
-/// let name = d;
-/// let age = 4;
-/// params!{a => 1, b => 2, c =>  name }  ---> generate Params::NamedParams{"a" : 1, "b": 2, "c": "d"}
-/// params!{ name, age } ---> generate Params::QuestionParams{ vec!["d", 4] }
+/// Construct positional or named parameters.
+/// ```
+/// use lake_driver::params;
+/// assert_eq!(params![42].replace("SELECT ?").unwrap(), "SELECT 42");
+/// assert_eq!(params!{id => 42}.replace("SELECT :id").unwrap(), "SELECT 42");
+/// ```
 #[macro_export]
 macro_rules! params {
     // Handle named parameters
@@ -267,8 +264,8 @@ macro_rules! params {
         $crate::Params::default()
     };
     ($($key:ident => $value:expr),* $(,)?) => {
-        $crate::Params::NamedParams({
-            let mut map = HashMap::new();
+        $crate::Params::named({
+            let mut map = ::std::collections::HashMap::new();
 
             $(
                 map.insert(stringify!($key).to_string(), $crate::Param::as_json_value(&$value));
@@ -278,7 +275,7 @@ macro_rules! params {
     };
     // Handle positional parameters
     ($($value:expr),* $(,)?) => {
-        $crate::Params::QuestionParams(vec![
+        $crate::Params::positional(vec![
             $(
                 $crate::Param::as_json_value(&$value),
             )*
@@ -303,7 +300,7 @@ macro_rules! impl_from_tuple_for_params {
         impl<$head: Param, $($tail: Param),*> From<($head, $($tail),*)> for Params {
             fn from(tuple: ($head, $($tail),*)) -> Self {
                 let (h, $($tail),*) = tuple;
-                Params::QuestionParams(vec![h.as_json_value(), $($tail.as_json_value()),*])
+                Params::positional(vec![h.as_json_value(), $($tail.as_json_value()),*])
             }
         }
 
@@ -314,7 +311,7 @@ macro_rules! impl_from_tuple_for_params {
     ($last:ident) => {
         impl<$last: Param> From<($last,)> for Params {
             fn from(tuple: ($last,)) -> Self {
-                Params::QuestionParams(vec![tuple.0.as_json_value()])
+                Params::positional(vec![tuple.0.as_json_value()])
             }
         }
     };
@@ -334,9 +331,9 @@ impl From<Option<serde_json::Value>> for Params {
 impl From<serde_json::Value> for Params {
     fn from(value: serde_json::Value) -> Self {
         match value {
-            serde_json::Value::Array(arr) => Params::QuestionParams(arr),
-            serde_json::Value::Object(obj) => Params::NamedParams(obj.into_iter().collect()),
-            other => Params::QuestionParams(vec![other]),
+            serde_json::Value::Array(arr) => Params::positional(arr),
+            serde_json::Value::Object(obj) => Params::named(obj.into_iter().collect()),
+            other => Params::positional(vec![other]),
         }
     }
 }
@@ -344,6 +341,34 @@ impl From<serde_json::Value> for Params {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use databend_common_ast::ast::{Expr, Literal};
+    use databend_common_ast::parser::parse_expr;
+    use serde_json::json;
+
+    #[test]
+    fn non_finite_floats_bind_as_text_not_null() {
+        let positional = params![
+            f32::NAN,
+            f64::INFINITY,
+            Some(f32::NEG_INFINITY),
+            None::<f64>
+        ];
+        assert_eq!(
+            positional.to_json_value(),
+            json!(["NaN", "inf", "-inf", null])
+        );
+        assert_eq!(
+            positional.replace("SELECT ?, ?, ?, ?").unwrap(),
+            "SELECT 'NaN', 'inf', '-inf', NULL"
+        );
+        let named = params! { n => f64::NAN, p => f32::INFINITY, m => f64::NEG_INFINITY };
+        assert_eq!(
+            named.to_json_value(),
+            json!({"n": "NaN", "p": "inf", "m": "-inf"})
+        );
+        let finite = Params::from((f32::MAX, f64::MIN, -0.0_f64));
+        assert_eq!(finite.to_json_value(), json!([f32::MAX, f64::MIN, -0.0]));
+    }
 
     #[test]
     fn temporal_params_preserve_wall_clock_and_offsets() {
@@ -370,19 +395,63 @@ mod tests {
                 "2025-01-01 12:00:00"
             ])
         );
-        assert_eq!(params.replace("SELECT ?, ?, ?, ?, ?, ?, ?"),
+        assert_eq!(params.replace("SELECT ?, ?, ?, ?, ?, ?, ?").unwrap(),
             "SELECT '2025-01-01', '2025-01-01 12:00:00.123456', '2025-01-01 12:00:00.123456+05:30', '2025-01-01 06:30:00.123456+00:00', '2025-01-01 14:30:00.123456+08:00', NULL, '2025-01-01 12:00:00'");
     }
 
+    fn bound_expr(params: Params, query: &str) -> Expr {
+        let sql = params.replace(query).unwrap();
+        let tokens = tokenize_sql(sql.strip_prefix("SELECT ").unwrap()).unwrap();
+        parse_expr(&tokens, Dialect::PostgreSQL).unwrap()
+    }
+
+    fn string_literal(expr: Expr) -> String {
+        match expr {
+            Expr::Literal {
+                value: Literal::String(value),
+                ..
+            } => value,
+            other => panic!("expected one string literal, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn try_merge_rejects_mixed_binding_styles() {
-        let mut params = params! {1};
-        assert!(matches!(
-            params.try_merge(params! {name => "value"}),
-            Err(e) if e.sql_state() == "22023"
-        ));
-        params.try_merge(params! {2}).unwrap();
-        assert_eq!(params.to_json_value(), serde_json::json!([1, 2]));
+    fn test_bound_strings_preserve_backslashes_and_quotes() {
+        for value in ["O'Reilly", r"C:\new\temp", r"C:\temp\", r"C:\O'Reilly"] {
+            for placeholder in ["?", "$1", ":path"] {
+                let params = if placeholder == ":path" {
+                    params! {path => value}
+                } else {
+                    params! {value}
+                };
+                let query = format!("SELECT {placeholder}");
+                assert_eq!(string_literal(bound_expr(params, &query)), value);
+            }
+        }
+    }
+
+    #[test]
+    fn test_bound_json_preserves_escapes() {
+        let value = json!({"quoted\"key": {"paths": [r"C:\new\temp", r"C:\O'Reilly\"]}});
+        let params = Params::positional(vec![value.clone()]);
+        let Expr::Cast { expr, .. } = bound_expr(params, "SELECT ?") else {
+            panic!("expected a JSON cast");
+        };
+        let decoded: serde_json::Value = serde_json::from_str(&string_literal(*expr)).unwrap();
+        assert_eq!(decoded, value);
+    }
+
+    #[test]
+    fn test_bound_array_stays_a_sql_array() {
+        let values = [r"C:\new\temp", "O'Reilly"];
+        let params = Params::positional(vec![json!(values)]);
+        let Expr::Array { exprs, .. } = bound_expr(params, "SELECT ?") else {
+            panic!("expected a SQL array");
+        };
+        assert_eq!(
+            exprs.into_iter().map(string_literal).collect::<Vec<_>>(),
+            values
+        );
     }
 
     #[test]
@@ -425,14 +494,7 @@ mod tests {
             let name = "d";
             let age = 4;
             let params = params! {a => 1, b => age, c => name};
-            match params {
-                Params::NamedParams(map) => {
-                    assert_eq!(map.get("a").unwrap(), &serde_json::json!(1));
-                    assert_eq!(map.get("b").unwrap(), &serde_json::json!(4));
-                    assert_eq!(map.get("c").unwrap(), &serde_json::json!("d"));
-                }
-                _ => panic!("Expected NamedParams"),
-            }
+            assert_eq!(params.to_json_value(), json!({"a": 1, "b": 4, "c": "d"}));
             let params = params! {};
             assert!(params.is_empty());
         }
@@ -442,57 +504,19 @@ mod tests {
             let name = "d";
             let age = 4;
             let params = params! {name, age, 33u64};
-            match params {
-                Params::QuestionParams(vec) => {
-                    assert_eq!(
-                        vec,
-                        vec![
-                            serde_json::json!("d"),
-                            serde_json::json!(4),
-                            serde_json::json!(33u64)
-                        ]
-                    );
-                }
-                _ => panic!("Expected QuestionParams"),
-            }
+            assert_eq!(params.to_json_value(), json!(["d", 4, 33u64]));
         }
 
         // Test into params for tuple
         {
             let params: Params = (1, "44", 2, 3, "55", "66").into();
-            match params {
-                Params::QuestionParams(vec) => {
-                    assert_eq!(
-                        vec,
-                        vec![
-                            serde_json::json!(1),
-                            serde_json::json!("44"),
-                            serde_json::json!(2),
-                            serde_json::json!(3),
-                            serde_json::json!("55"),
-                            serde_json::json!("66"),
-                        ]
-                    );
-                }
-                _ => panic!("Expected QuestionParams"),
-            }
+            assert_eq!(params.to_json_value(), json!([1, "44", 2, 3, "55", "66"]));
         }
 
         // Test Option<T>
         {
             let params: Params = (Some(1), None::<()>, Some("44"), None::<()>).into();
-            match params {
-                Params::QuestionParams(vec) => assert_eq!(
-                    vec,
-                    vec![
-                        serde_json::json!(1),
-                        serde_json::Value::Null,
-                        serde_json::json!("44"),
-                        serde_json::Value::Null,
-                    ]
-                ),
-                _ => panic!("Expected QuestionParams"),
-            }
+            assert_eq!(params.to_json_value(), json!([1, null, "44", null]));
         }
 
         // Test into params for serde_json
@@ -506,39 +530,20 @@ mod tests {
             "f": "66",
             })
             .into();
-            match params {
-                Params::NamedParams(map) => {
-                    assert_eq!(map.get("a").unwrap(), &serde_json::json!(1));
-                    assert_eq!(map.get("b").unwrap(), &serde_json::json!("44"));
-                    assert_eq!(map.get("c").unwrap(), &serde_json::json!(2));
-                    assert_eq!(map.get("d").unwrap(), &serde_json::json!(3));
-                    assert_eq!(map.get("e").unwrap(), &serde_json::json!("55"));
-                    assert_eq!(map.get("f").unwrap(), &serde_json::json!("66"));
-                }
-                _ => panic!("Expected NamedParams"),
-            }
+            assert_eq!(
+                params.to_json_value(),
+                json!({"a": 1, "b": "44", "c": 2, "d": 3, "e": "55", "f": "66"})
+            );
         }
 
         // Test into params for serde_json::Value::Array
         {
             let params: Params =
                 serde_json::json!([1, "44", 2, serde_json::json!({"a" : 1}), "55", "66"]).into();
-            match params {
-                Params::QuestionParams(vec) => {
-                    assert_eq!(
-                        vec,
-                        vec![
-                            serde_json::json!(1),
-                            serde_json::json!("44"),
-                            serde_json::json!(2),
-                            serde_json::json!({"a": 1}),
-                            serde_json::json!("55"),
-                            serde_json::json!("66"),
-                        ]
-                    );
-                }
-                _ => panic!("Expected QuestionParams"),
-            }
+            assert_eq!(
+                params.to_json_value(),
+                json!([1, "44", 2, {"a": 1}, "55", "66"])
+            );
         }
     }
 
@@ -583,18 +588,61 @@ mod tests {
     fn bind_timestamp_ntz_casts() {
         let ts = "2025-01-01 12:00:00.123456";
         assert_eq!(
-            params! {ts, 7}.replace("SELECT CAST(? AS TIMESTAMP_NTZ), '?' AS `a``?`, ? /* ? */"),
+            params! {ts, 7}
+                .replace("SELECT CAST(? AS TIMESTAMP_NTZ), '?' AS `a``?`, ? /* ? */")
+                .unwrap(),
             format!("SELECT CAST('{ts}' AS TIMESTAMP_NTZ), '?' AS `a``?`, 7 /* ? */")
         );
         assert_eq!(
-            params! {ts}.replace("SELECT ?::TIMESTAMP_NTZ"),
+            params! {ts}.replace("SELECT ?::TIMESTAMP_NTZ").unwrap(),
             format!("SELECT '{ts}'::TIMESTAMP_NTZ")
         );
         assert_eq!(
             params! {ts => ts, n => 7}
-                .replace("SELECT :ts::TIMESTAMP_NTZ, CAST(:ts AS TIMESTAMP_NTZ), :n, ':ts' -- :n"),
+                .replace("SELECT :ts::TIMESTAMP_NTZ, CAST(:ts AS TIMESTAMP_NTZ), :n, ':ts' -- :n")
+                .unwrap(),
             format!("SELECT '{ts}'::TIMESTAMP_NTZ, CAST('{ts}' AS TIMESTAMP_NTZ), 7, ':ts' -- :n")
         );
+    }
+
+    #[test]
+    fn repeated_parameters_and_merging() {
+        let mut params = params!["你好"];
+        params.try_merge(params![2]).unwrap();
+        assert_eq!(
+            params.replace("SELECT $2, $1, $2").unwrap(),
+            "SELECT 2, '你好', 2"
+        );
+        assert_eq!(
+            params.try_merge(params! {id => 1}).unwrap_err().sql_state(),
+            "22023"
+        );
+        let mut named = params! {id => 1};
+        named.try_merge(params! {other => 2}).unwrap();
+        assert_eq!(
+            named.replace("SELECT :id, :other, :id").unwrap(),
+            "SELECT 1, 2, 1"
+        );
+        assert_eq!(named.replace("SELECT (").unwrap_err().sql_state(), "22023");
+        for (sql, params) in [
+            (
+                "SELECT array_map(a, x -> x + ? + ?), ? FROM t",
+                params![1, 2, 1],
+            ),
+            (
+                "SELECT array_map(a, x -> x + $1 + $2), $1 FROM t",
+                params![1, 2],
+            ),
+            (
+                "SELECT array_map(a, x -> x + :id + :other), :id FROM t",
+                named,
+            ),
+        ] {
+            assert_eq!(
+                params.replace(sql).unwrap(),
+                "SELECT array_map(a, x -> x + 1 + 2), 1 FROM t"
+            );
+        }
     }
 
     #[test]
@@ -602,30 +650,27 @@ mod tests {
         let params = params! {1, "44", 2, 3, "55", "66"};
         let sql =
             "SELECT * FROM table WHERE a = ? AND '?' = cj AND b = ? AND c = ? AND d = ? AND e = ? AND f = ?";
-        let replaced_sql = params.replace(sql);
-        assert_eq!(replaced_sql, "SELECT * FROM table WHERE a = 1 AND '?' = cj AND b = '44' AND c = 2 AND d = 3 AND e = '55' AND f = '66'");
-        let statement = parse_statement(sql);
-        let replaced_sql = params.replace_with_statement(sql, statement.as_ref());
+        let replaced_sql = params.replace(sql).unwrap();
         assert_eq!(replaced_sql, "SELECT * FROM table WHERE a = 1 AND '?' = cj AND b = '44' AND c = 2 AND d = 3 AND e = '55' AND f = '66'");
 
         let params = params! {a => 1, b => "44", c => 2, d => 3, e => "55", f => "66"};
 
         {
             let sql = "SELECT * FROM table WHERE a = :a AND '?' = cj AND b = :b AND c = :c AND d = :d AND e = :e AND f = :f";
-            let replaced_sql = params.replace(sql);
+            let replaced_sql = params.replace(sql).unwrap();
             assert_eq!(replaced_sql, "SELECT * FROM table WHERE a = 1 AND '?' = cj AND b = '44' AND c = 2 AND d = 3 AND e = '55' AND f = '66'");
         }
 
         {
             let sql = "SELECT b = :b, a = :a FROM table WHERE a = :a AND '?' = cj AND b = :b AND c = :c AND d = :d AND e = :e AND f = :f";
-            let replaced_sql = params.replace(sql);
+            let replaced_sql = params.replace(sql).unwrap();
             assert_eq!(replaced_sql, "SELECT b = '44', a = 1 FROM table WHERE a = 1 AND '?' = cj AND b = '44' AND c = 2 AND d = 3 AND e = '55' AND f = '66'");
         }
 
         {
             let params = params! {1, "44", 2, 3, "55", "66"};
             let sql = "SELECT $3, $2, $1 FROM table WHERE a = $1 AND '?' = cj AND b = $2 AND c = $3 AND d = $4 AND e = $5 AND f = $6";
-            let replaced_sql = params.replace(sql);
+            let replaced_sql = params.replace(sql).unwrap();
             assert_eq!(replaced_sql, "SELECT 2, '44', 1 FROM table WHERE a = 1 AND '?' = cj AND b = '44' AND c = 2 AND d = 3 AND e = '55' AND f = '66'");
         }
     }

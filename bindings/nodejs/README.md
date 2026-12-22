@@ -72,6 +72,13 @@ Positional and named `Date` parameters bind as UTC timestamps with an explicit
 calendar date, a wall clock, or an original offset not stored by JavaScript
 `Date`, pass a string instead. Strings are not reformatted.
 
+### First row and non-finite numbers
+
+`queryRow()` returns the first row or `null` for an empty result. It releases
+remaining pages, so consume the full result to observe errors on later pages.
+Non-finite numbers bind as the strings `NaN`, `inf` and `-inf`, not SQL `NULL`.
+Use `SELECT ?::DOUBLE` to request a floating-point result.
+
 ### Query ID tracking
 
 On a REST connection, `conn.lastQueryId()` is synchronous. Once the driver

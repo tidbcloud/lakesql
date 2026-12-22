@@ -509,7 +509,7 @@ impl Session {
                     QueryKind::Put(l, r) => self.conn.put_files(&l, &r).await?,
                     QueryKind::Get(l, r) => self.conn.get_files(&l, &r).await?,
                     QueryKind::GenData(t, s, o) => self.gendata(t, s, o).await?,
-                    _ => self.conn.query(query).iter_ext().await?,
+                    _ => self.conn.query(query).iter_with_stats().await?,
                 };
 
                 let mut displayer = FormatDisplay::new(

@@ -25,6 +25,7 @@ lake-client = { workspace = true }
 lake-driver-core = { workspace = true }
 lake-driver-macros = { workspace = true }
 tokio-stream = { workspace = true }
+futures-core = "0.3"
 
 csv = "1.3"
 databend-common-ast = { workspace = true }
