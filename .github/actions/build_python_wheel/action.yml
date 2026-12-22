@@ -41,7 +41,6 @@ runs:
       with:
         python-version: "3.8"
     - name: Build wheel
-      id: build-wheel
       uses: PyO3/maturin-action@v1
       with:
         working-directory: bindings/python
@@ -49,7 +48,6 @@ runs:
         manylinux: ${{ steps.opts.outputs.manylinux }}
         sccache: "true"
         args: ${{ steps.opts.outputs.build-args }}
-    # maturin-action downloads maturin anonymously without retries inside manylinux.
     - name: Upload wheel
       uses: actions/upload-artifact@v7
       with:

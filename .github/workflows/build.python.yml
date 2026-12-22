@@ -28,16 +28,14 @@ jobs:
         with:
           cache-key: bindings-python-${{ inputs.platform }}
           target: ${{ inputs.target }}
-      # Keep both outer step names in sync with retry_runner_loss.js: the
-      # Actions jobs API reports the composite invocation, not its inner step.
-      - name: Build wheels
+      - name: Build Python 3.9+ ABI3 wheel
         if: inputs.wheel == 'py39-abi' || inputs.wheel == 'both'
         uses: ./.github/actions/build_python_wheel
         with:
           target: ${{ inputs.target }}
           artifact: bindings-python-${{ inputs.platform }}-py39-abi
           wheel: py39-abi
-      - name: Build wheels
+      - name: Build CPython 3.8 wheel
         if: inputs.wheel == 'cp38' || inputs.wheel == 'both'
         uses: ./.github/actions/build_python_wheel
         with:
