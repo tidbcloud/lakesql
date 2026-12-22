@@ -26,14 +26,19 @@ jobs:
         working-directory: bindings/nodejs
         run: pnpm run test:types
 
-  build:
+  build_linux_x86_64:
+    needs: check
+    uses: ./.github/workflows/build.nodejs.yml
+    with:
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-22.04
+
+  build_other:
     needs: check
     name: build-${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
           - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04 }
           - { target: x86_64-unknown-linux-musl, runner: ubuntu-latest }
           - { target: aarch64-unknown-linux-musl, runner: ubuntu-latest }
@@ -42,59 +47,14 @@ jobs:
           # - { target: aarch64-pc-windows-msvc, runner: windows-latest }
           - { target: x86_64-apple-darwin, runner: macos-latest }
           - { target: aarch64-apple-darwin, runner: macos-latest }
-    steps:
-      - uses: actions/checkout@v6
-      - name: Setup Rust toolchain
-        uses: ./.github/actions/setup
-        with:
-          cache-key: bindings-nodejs-${{ matrix.target }}
-          target: ${{ matrix.target }}
-      - name: Setup node
-        uses: actions/setup-node@v6
-        with:
-          node-version: "22"
-      - name: Install ziglang
-        if: contains(matrix.target, '-unknown-linux-')
-        uses: goto-bus-stop/setup-zig@v2
-        with:
-          version: 0.11.0
-      - name: Corepack
-        working-directory: bindings/nodejs
-        run: npm i -g --force corepack && corepack enable
-      - name: Install dependencies
-        working-directory: bindings/nodejs
-        run: pnpm install
-      - name: build
-        working-directory: bindings/nodejs
-        shell: bash
-        env:
-          RUST_TARGET: ${{ matrix.target }}
-          MACOSX_DEPLOYMENT_TARGET: 10.12
-        run: |
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            pnpm run build:debug
-          else
-            pnpm run build
-          fi
-      - name: Check generated types
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        working-directory: bindings/nodejs
-        run: |
-          pnpm run test:types
-          git diff --exit-code -- native.d.ts
-      - name: strip for macos
-        if: endsWith(matrix.target, '-apple-darwin')
-        working-directory: bindings/nodejs
-        run: |
-          strip -x ./*.node
-      - uses: actions/upload-artifact@v7
-        with:
-          name: bindings-nodejs-${{ matrix.target }}
-          path: bindings/nodejs/*.node
+    uses: ./.github/workflows/build.nodejs.yml
+    with:
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.runner }}
 
   integration:
     name: integration-${{ matrix.ver }}
-    needs: build
+    needs: build_linux_x86_64
     runs-on: ubuntu-latest
     permissions:
       contents: read

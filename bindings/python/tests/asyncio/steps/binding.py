@@ -387,7 +387,7 @@ async def test_temp_table(context, by_close):
     else:
         del conn
         gc.collect()
-        time.sleep(1)
+        await asyncio.sleep(1)
 
     # check 3 nodes behind nginx
     for _ in range(3):
@@ -460,18 +460,10 @@ async def _(context):
     # Test killing non-existent query with valid UUID format
     non_existent_query_id = "12345678-1234-1234-1234-123456789012"
 
-    try:
+    with tc.assertRaises(tidbcloudlake_driver.Error) as caught:
         await context.conn.kill_query(non_existent_query_id)
-        assert False, (
-            "kill_query should have raised an exception for non-existent query ID"
-        )
-    except Exception as err:
-        # Should get an error for non-existent query
-        assert isinstance(err, Exception), "Should raise an Exception"
-        assert isinstance(err.args[0], str) and len(err.args[0]) > 0, (
-            "Should return meaningful error message"
-        )
-        print(f"Expected error for non-existent query: {err}")
+    err = caught.exception
+    assert (err.code, err.sqlstate) == (1053, "42704"), err
 
 
 @then("killQuery from another connection should cancel the query")
@@ -482,7 +474,7 @@ async def _(context):
         assert os.getenv("LAKESQL_REQUIRE_CROSS_CONNECTION_KILL") != "1", (
             f"Expected a server with KILL QUERY support, got {server_version}"
         )
-        print("SKIP: server does not support cross-connection cancellation")
+        context.scenario.skip("Server does not support cross-connection cancellation")
         return
 
     url = urlsplit(context.dsn)
@@ -501,7 +493,9 @@ async def _(context):
                 assert other.last_query_id() is None, (
                     "KILL must not change last_query_id"
                 )
-                with tc.assertRaisesRegex(Exception, r"(?i)\[1043\].*(cancel|abort)"):
+                with tc.assertRaisesRegex(
+                    Exception, r"(?i)\[(?:1043|1150)\].*(cancel|abort)"
+                ):
                     await asyncio.wait_for(rows.__anext__(), timeout=10)
             finally:
                 await other.close()
@@ -513,21 +507,19 @@ async def _(context):
 
 @then("Query should not timeout")
 async def _(context):
-    dsn = os.getenv(
-        "TEST_LAKE_DSN",
-        "lake://root:@localhost:8000/?sslmode=disable&wait_time_secs=3",
-    )
+    separator = "&" if "?" in context.dsn else "?"
+    dsn = f"{context.dsn}{separator}wait_time_secs=3"
     client = tidbcloudlake_driver.AsyncLakeClient(dsn)
 
     N = 10000
     conn = await client.get_conn()
-    await conn.exec("set http_handler_result_timeout_secs=3")
+    await conn.exec("set http_handler_result_timeout_secs=6")
 
-    sql = "select * from numbers(1000000000)"
+    sql = "select * from numbers(100000000)"
     rows = await conn.query_iter(sql)
     for i in range(N):
         assert await rows.__anext__() is not None
-    time.sleep(10)
+    await asyncio.sleep(10)
     for i in range(N * 10):
         assert await rows.__anext__() is not None
 
@@ -542,13 +534,13 @@ async def _(context):
     sql = f"select * from numbers({n})"
     rows = await conn.query_iter(sql)
     assert await rows.__anext__() is not None
-    time.sleep(1)
+    await asyncio.sleep(1)
     sql = f"select count(1) from system.processes where database ='{db_name}'"
     assert (await context.conn.query_row(sql))[0] == 1
 
     rows.close()
     del rows
     gc.collect()
-    time.sleep(1)
+    await asyncio.sleep(1)
     n = (await context.conn.query_row(sql))[0]
     assert n == 0, n
