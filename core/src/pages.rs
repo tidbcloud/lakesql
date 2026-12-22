@@ -298,12 +298,10 @@ impl Drop for Pages {
     fn drop(&mut self) {
         // The query may still be running, but this result no longer pins it.
         self.client.release_owned_query(&self.query_id);
-        if let Some(uri) = &self.next_uri {
-            if uri.contains("/page/") || self.next_page_future.is_none() {
-                debug!("Dropping pages for {}", self.query_id);
-                self.client.finalize_query(&self.query_id);
-                return;
-            }
+        if self.next_uri.is_some() && (self.next_page_future.is_none() || self.has_next_page()) {
+            debug!("Dropping pages for {}", self.query_id);
+            self.client.finalize_query(&self.query_id);
+            return;
         }
         self.client.unregister_query_for_heartbeat(&self.query_id);
     }
