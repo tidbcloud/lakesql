@@ -13,25 +13,24 @@
 // limitations under the License.
 
 mod client;
-pub mod conn;
+mod conn;
+mod iterator;
 mod params;
 mod placeholder;
-pub mod rest_api;
+mod rest_api;
+mod stage;
 
-pub use client::Client;
-pub use client::Connection;
-pub use client::InsertCursor;
-pub use client::LoadMethod;
-pub use client::QueryCursor;
-pub use client::{FromRow, ToRow};
-pub use conn::ConnectionInfo;
-pub use params::Param;
-pub use params::Params;
+pub use client::{
+    Client, Connection, ExecBuilder, FromRow, InsertCursor, LoadMethod, QueryBuilder, ToRow,
+};
+pub use conn::{ConnectionInfo, Reader};
+pub use iterator::{RowIterator, RowStatsIterator};
+pub use params::{Param, Params};
 
 // pub use for convenience
 pub use lake_client::schema::{DataType, DecimalSize, Field, NumberDataType, Schema, SchemaRef};
 pub use lake_driver_core::error::{Error, Result};
-pub use lake_driver_core::rows::{Row, RowIterator, RowStatsIterator, RowWithStats, ServerStats};
+pub use lake_driver_core::rows::{Row, RowWithStats, ServerStats};
 pub use lake_driver_core::value::Interval;
 pub use lake_driver_core::value::{NumberValue, Value};
 

@@ -16,7 +16,11 @@ use std::fmt::Debug;
 use std::future::Future;
 
 use chrono::{NaiveDate, NaiveDateTime};
-use lake_driver::{Client, Connection, Error, Field, FromRow, Row, Schema, ToRow, Value};
+use futures_core::stream::FusedStream;
+use lake_driver::{
+    Client, Connection, Error, Field, FromRow, Row, RowIterator, Schema, ToRow, Value,
+};
+use tokio_stream::StreamExt;
 
 use crate::common::DEFAULT_DSN;
 
@@ -95,7 +99,7 @@ async fn test_orm() -> lake_driver::Result<()> {
         },
     ];
 
-    let mut insert = connection.insert::<UserRow>("users").await?;
+    let mut insert = connection.insert::<UserRow>("users")?;
 
     for user in &test_users {
         insert.write(user).await?;
@@ -108,11 +112,10 @@ async fn test_orm() -> lake_driver::Result<()> {
         "Should insert {} rows",
         test_users.len()
     );
-    let cursor = connection
+    let retrieved_users = connection
         .query_as::<UserRow>("SELECT * FROM users ORDER BY id")
+        .all()
         .await?;
-
-    let retrieved_users = cursor.fetch_all().await?;
 
     assert_eq!(
         retrieved_users.len(),
@@ -132,30 +135,82 @@ async fn test_orm() -> lake_driver::Result<()> {
         assert!(actual.unknown.is_empty());
     }
 
-    let selected = connection
-        .query_as::<UserView>("SELECT ?fields FROM users WHERE id = ?")
-        .bind((2,))
-        .await?
-        .fetch_all()
+    let query = |id: i32| {
+        connection
+            .query_as::<UserView>("SELECT ?fields FROM users WHERE id >= ? ORDER BY id")
+            .bind((id,))
+    };
+    let selected = query(2).first().await?.unwrap();
+    assert_eq!(selected.username.0, "bob");
+    assert_eq!(selected.note, None);
+    assert!(selected.local.is_empty());
+    assert!(query(5).first().await?.is_none());
+    let mut rows: RowIterator<UserView> = query(1).iter().await?;
+    assert!(rows.query_id().is_some());
+    assert_eq!(rows.schema().fields().len(), 2);
+    let first_two = (&mut rows)
+        .take(2)
+        .collect::<lake_driver::Result<Vec<_>>>()
         .await?;
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected[0].username.0, "bob");
-    assert_eq!(selected[0].note, None);
-    assert!(selected[0].local.is_empty());
+    assert_eq!(first_two[0].username.0, "alice");
+    assert_eq!(first_two[1].username.0, "bob");
+    assert!(!rows.is_terminated());
+    rows.close();
+    rows.close();
+    assert!(rows.is_terminated());
+    assert!(rows.next().await.is_none());
+    assert!(rows.next().await.is_none());
+    assert!(rows.query_id().is_some());
+    assert_eq!(rows.schema().fields().len(), 2);
 
     // Explicit projections are read by position; result labels need not match.
-    let mut cursor = connection
+    let mut rows = connection
         .query_as::<UserView>(
             "SELECT user_name AS name_alias, note AS note_alias FROM users WHERE id = 1",
         )
+        .iter()
         .await?;
-    let selected = cursor.fetch().await?.unwrap();
+    let selected = rows.next().await.unwrap()?;
     assert_eq!(selected.username.0, "alice");
     assert_eq!(selected.note.as_deref(), Some("sent an invite"));
-    assert!(cursor.fetch().await?.is_none());
+    assert!(rows.next().await.is_none());
 
     let _ = connection.exec("DROP TABLE users").await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn test_orm_nested_non_finite_floats() -> lake_driver::Result<()> {
+    struct Samples;
+    impl ToRow for Samples {
+        fn insert_field_names() -> Vec<&'static str> {
+            vec!["samples"]
+        }
+        fn to_values(&self) -> Vec<Value> {
+            vec![Value::Array(vec![
+                f64::NAN.into(),
+                f64::INFINITY.into(),
+                f64::NEG_INFINITY.into(),
+            ])]
+        }
+    }
+
+    let connection = prepare().await;
+    let database = format!(
+        "orm_floats_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    );
+    let table = format!("{database}.readings");
+    with_test_database(&connection, &database, async {
+        connection.exec(&format!("CREATE TABLE {table} (samples ARRAY(DOUBLE))")).await?;
+        let mut insert = connection.insert::<Samples>(&table)?;
+        insert.write(&Samples).await?;
+        insert.end().await?;
+        let sql = format!("SELECT isnan(samples[1]), isinf(samples[2]), isinf(samples[3]), samples[3] < 0 FROM {table}");
+        let row = connection.query(&sql).first().await?.ok_or_else(|| Error::bad_argument("missing samples"))?;
+        let flags: (bool, bool, bool, bool) = row.try_into()?;
+        check_eq(&flags, &(true, true, true, true), "nested floats")
+    }).await
 }
 
 #[tokio::test]
@@ -189,31 +244,27 @@ async fn test_orm_quoted_names_and_nullable_floats() -> lake_driver::Result<()> 
                     "CREATE TABLE {table} (`User ID` INT NOT NULL, `has``tick` INT NOT NULL, single_value FLOAT NULL, double_value DOUBLE NULL)"
                 ))
                 .await?;
-            let mut insert = connection.insert::<Reading>(&table).await?;
-            for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-                expect_non_finite_error(
-                    insert.write(&Reading { user_id: 99, reading_id: 99, single_value: Some(invalid), double_value: None }).await,
-                )?;
-            }
-            for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-                expect_non_finite_error(
-                    insert.write(&Reading { user_id: 99, reading_id: 99, single_value: None, double_value: Some(invalid) }).await,
-                )?;
-            }
+            let mut insert = connection.insert::<Reading>(&table)?;
             let expected = vec![
                 Reading { user_id: 1, reading_id: 7, single_value: Some(1.25), double_value: Some(-2.5) },
                 Reading { user_id: 2, reading_id: 8, single_value: None, double_value: None },
+                Reading { user_id: 3, reading_id: 9, single_value: Some(f32::INFINITY), double_value: Some(f64::NEG_INFINITY) },
+                Reading { user_id: 4, reading_id: 10, single_value: Some(f32::NEG_INFINITY), double_value: Some(f64::INFINITY) },
             ];
             for reading in &expected {
                 insert.write(reading).await?;
             }
-            check_eq(&insert.end().await?, &2, "inserted row count")?;
+            insert.write(&Reading { user_id: 5, reading_id: 11, single_value: Some(f32::NAN), double_value: Some(f64::NAN) }).await?;
+            check_eq(&insert.end().await?, &5, "inserted row count")?;
 
             // The `?fields` inside the string literal must not be expanded.
             let sql = format!(
                 "SELECT ?fields FROM {table} WHERE `has``tick` >= ? AND 'x?fields' <> '' ORDER BY `User ID`"
             );
-            let rows = connection.query_as::<Reading>(&sql).bind((7,)).await?.fetch_all().await?;
+            let mut rows = connection.query_as::<Reading>(&sql).bind((7,)).all().await?;
+            let nan = rows.pop().ok_or_else(|| Error::bad_argument("missing NaN row"))?;
+            check_eq(&nan.single_value.map(f32::is_nan), &Some(true), "Float32 NaN")?;
+            check_eq(&nan.double_value.map(f64::is_nan), &Some(true), "Float64 NaN")?;
             check_eq(&rows, &expected, &format!("query_as rows ({mode})"))
         })
         .await?;
@@ -274,19 +325,6 @@ fn check_eq<T: PartialEq + Debug + ?Sized>(
     Ok(())
 }
 
-fn expect_non_finite_error(result: lake_driver::Result<()>) -> lake_driver::Result<()> {
-    match result {
-        Err(error)
-            if error.sql_state() == "22023" && error.to_string().contains("non-finite float") =>
-        {
-            Ok(())
-        }
-        other => Err(Error::bad_argument(format!(
-            "expected non-finite float error, got {other:?}"
-        ))),
-    }
-}
-
 #[tokio::test]
 async fn test_orm_disposable_database_cleaned_after_failed_comparison() -> lake_driver::Result<()> {
     let connection = prepare().await;
@@ -305,7 +343,7 @@ async fn test_orm_disposable_database_cleaned_after_failed_comparison() -> lake_
     let database_row = connection
         .query("SELECT name FROM system.databases WHERE name = ?")
         .bind((database,))
-        .one()
+        .first()
         .await?;
     assert!(
         database_row.is_none(),
@@ -346,14 +384,14 @@ async fn temporal_insert_preserves_instant_and_wall_clock() -> lake_driver::Resu
         let table = format!("{database}.events");
         with_test_database(&conn, &database, async {
             conn.exec(&format!("CREATE TABLE {table} (`local` TIMESTAMP, instant TIMESTAMP, missing TIMESTAMP NULL)")).await?;
-            let mut insert = conn.insert::<Event>(&table).await?;
+            let mut insert = conn.insert::<Event>(&table)?;
             insert.write(&event).await?;
             insert.end().await?;
-            let same_session: Event = conn.query(&format!("SELECT * FROM {table}")).one().await?
+            let same_session: Event = conn.query(&format!("SELECT * FROM {table}")).first().await?
                 .ok_or_else(|| Error::bad_argument("missing temporal row"))?.try_into()?;
             check_eq(&same_session, &event, mode)?;
             conn.exec("SET timezone = 'UTC'").await?;
-            let row = conn.query(&format!("SELECT * FROM {table}")).one().await?
+            let row = conn.query(&format!("SELECT * FROM {table}")).first().await?
                 .ok_or_else(|| Error::bad_argument("missing temporal row"))?;
             let actual: Event = row.try_into()?;
             let expected = Event {
@@ -390,7 +428,7 @@ fn temporal_writes_match_regular_params() {
     let values = event.to_values();
     assert_eq!(values[1], Value::TimestampNtz(event.local));
     assert_eq!(values[4], Value::Null);
-    let encoded = Params::QuestionParams(values.iter().map(Value::to_json_value).collect());
+    let encoded = Params::positional(values.iter().map(Value::to_json_value).collect());
     let bound = Params::from((
         event.day,
         event.local,

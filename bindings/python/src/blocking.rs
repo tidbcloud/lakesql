@@ -82,9 +82,10 @@ impl BlockingLakeConnection {
         sql: String,
         params: Option<Bound<PyAny>>,
     ) -> PyResult<String> {
-        let this = self.0.clone();
-        let params = to_sql_params(params)?;
-        Ok(this.format_sql(&sql, params))
+        match to_sql_params(params)? {
+            Some(params) => Ok(self.0.format_sql(&sql, params).map_err(DriverError::new)?),
+            None => Ok(sql),
+        }
     }
 
     #[pyo3(signature = (sql, params=None))]
@@ -92,11 +93,13 @@ impl BlockingLakeConnection {
         let this = self.0.clone();
         let params = to_sql_params(params)?;
         let ret = wait_for_future(py, async move {
-            if params.is_empty() {
-                this.exec(&sql).await.map_err(DriverError::new)
+            let exec = this.exec(&sql);
+            let exec = if let Some(p) = params {
+                exec.bind(p)
             } else {
-                this.exec(&sql).bind(params).await.map_err(DriverError::new)
-            }
+                exec
+            };
+            exec.await.map_err(DriverError::new)
         })?;
         Ok(ret)
     }
@@ -111,15 +114,13 @@ impl BlockingLakeConnection {
         let this = self.0.clone();
         let params = to_sql_params(params)?;
         let ret = wait_for_future(py, async move {
-            if params.is_empty() {
-                this.query(&sql).one().await.map_err(DriverError::new)
+            let query = this.query(&sql);
+            let query = if let Some(p) = params {
+                query.bind(p)
             } else {
-                this.query(&sql)
-                    .bind(params)
-                    .one()
-                    .await
-                    .map_err(DriverError::new)
-            }
+                query
+            };
+            query.first().await.map_err(DriverError::new)
         })?;
         Ok(ret.map(Row::new))
     }
@@ -134,15 +135,13 @@ impl BlockingLakeConnection {
         let this = self.0.clone();
         let params = to_sql_params(params)?;
         let rows = wait_for_future(py, async move {
-            if params.is_empty() {
-                this.query(&sql).all().await.map_err(DriverError::new)
+            let query = this.query(&sql);
+            let query = if let Some(p) = params {
+                query.bind(p)
             } else {
-                this.query(&sql)
-                    .bind(params)
-                    .all()
-                    .await
-                    .map_err(DriverError::new)
-            }
+                query
+            };
+            query.all().await.map_err(DriverError::new)
         })?;
         Ok(rows.into_iter().map(Row::new).collect())
     }
@@ -157,15 +156,13 @@ impl BlockingLakeConnection {
         let this = self.0.clone();
         let params = to_sql_params(params)?;
         let it = wait_for_future(py, async {
-            if params.is_empty() {
-                this.query(&sql).iter().await.map_err(DriverError::new)
+            let query = this.query(&sql);
+            let query = if let Some(p) = params {
+                query.bind(p)
             } else {
-                this.query(&sql)
-                    .bind(params)
-                    .iter()
-                    .await
-                    .map_err(DriverError::new)
-            }
+                query
+            };
+            query.iter().await.map_err(DriverError::new)
         })?;
         Ok(RowIterator::new(it))
     }
@@ -387,11 +384,12 @@ impl BlockingLakeCursor {
             } else {
                 RowcountMode::Unknown
             };
-            let rows = if params.is_empty() {
-                query.iter_ext().await?
+            let query = if let Some(p) = params {
+                query.bind(p)
             } else {
-                query.bind(params).iter_ext().await?
+                query
             };
+            let rows = query.iter_with_stats().await?;
             let mut rows = capture_stats(rows, cursor_stats);
             let first = rows.next().await.transpose()?;
             Ok::<_, lake_driver::Error>((rowcount_mode, first, rows))

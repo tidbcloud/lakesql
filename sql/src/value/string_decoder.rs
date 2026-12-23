@@ -635,7 +635,7 @@ fn parse_decimal(text: &str, size: DecimalSize) -> Result<NumberValue> {
 
         let result = if size.precision > 38 {
             NumberValue::Decimal256(i256::from_str(digits)?, size)
-        } else if size.precision > 19 {
+        } else if size.precision > 18 {
             NumberValue::Decimal128(digits.parse::<i128>()?, size)
         } else {
             NumberValue::Decimal64(digits.parse::<i64>()?, size)
@@ -658,6 +658,27 @@ fn parse_decimal(text: &str, size: DecimalSize) -> Result<NumberValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decode_decimal19_without_i64_overflow() {
+        let settings = ResultFormatSettings::default();
+        for (scale, text) in [
+            (0, "9223372036854775808"),
+            (0, "-9223372036854775808"),
+            (2, "99999999999999999.99"),
+            (19, "0.9999999999999999999"),
+        ] {
+            let ty = DataType::Decimal(DecimalDataType::Decimal128(DecimalSize {
+                precision: 19,
+                scale,
+            }));
+            let value = Value::try_from((&ty, text.to_string(), &settings)).unwrap();
+            assert_eq!(value.to_string(), text);
+
+            let array = DataType::Array(Box::new(ty));
+            let nested = Value::try_from((&array, format!("[{text}]"), &settings)).unwrap();
+            assert_eq!(nested, Value::Array(vec![value]));
+        }
+    }
 
     #[test]
     fn decode_timestamp_ntz_ignores_session_timezone() {

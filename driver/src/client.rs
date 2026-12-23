@@ -12,27 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod query;
+pub use query::{ExecBuilder, QueryBuilder};
+
 use log::error;
 use once_cell::sync::Lazy;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::OnceLock;
 use url::Url;
 
-use crate::params::parse_statement;
-use crate::placeholder::PlaceholderVisitor;
-use crate::ConnectionInfo;
-use crate::Params;
+use crate::{ConnectionInfo, Params, Reader, RowStatsIterator};
 
 use databend_common_ast::ast::quote::QuotedIdent;
-use databend_common_ast::ast::Statement;
 use databend_common_ast::parser::token::TokenKind;
 use databend_common_ast::parser::{parse_table_ref, tokenize_sql, Dialect};
 use lake_client::PresignedResponse;
 use lake_driver_core::error::{Error, Result};
-use lake_driver_core::rows::{Row, RowIterator, RowStatsIterator, ServerStats};
-use lake_driver_core::value::{NumberValue, Value};
-use tokio_stream::StreamExt;
+use lake_driver_core::rows::{Row, ServerStats};
+use lake_driver_core::value::Value;
 
 use crate::rest_api::RestAPIConnection;
 
@@ -41,26 +38,10 @@ static VERSION: Lazy<String> = Lazy::new(|| {
     version.to_string()
 });
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadMethod {
     Stage,
     Streaming,
-}
-
-fn statement_is_dml(statement: Option<&Statement>) -> bool {
-    match statement {
-        Some(Statement::StatementWithSettings { stmt, .. }) => statement_is_dml(Some(stmt)),
-        Some(
-            Statement::Insert(_)
-            | Statement::InsertMultiTable(_)
-            | Statement::Replace(_)
-            | Statement::MergeInto(_)
-            | Statement::Delete(_)
-            | Statement::Update(_)
-            | Statement::CopyIntoTable(_),
-        ) => true,
-        _ => false,
-    }
 }
 
 impl FromStr for LoadMethod {
@@ -81,20 +62,21 @@ pub struct Client {
     name: String,
 }
 
-use crate::conn::Reader;
-
 pub struct Connection {
     inner: RestAPIConnection,
 }
 
 impl Client {
-    pub fn new(dsn: String) -> Self {
+    pub fn new(dsn: impl Into<String>) -> Self {
         let name = format!("lake-driver-rust/{}", VERSION.as_str());
-        Self { dsn, name }
+        Self {
+            dsn: dsn.into(),
+            name,
+        }
     }
 
-    pub fn with_name(mut self, name: String) -> Self {
-        self.name = name;
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
         self
     }
 
@@ -139,7 +121,7 @@ impl Connection {
         self.inner.version().await
     }
 
-    pub fn format_sql<P: Into<Params> + Send>(&self, sql: &str, params: P) -> String {
+    pub fn format_sql<P: Into<Params> + Send>(&self, sql: &str, params: P) -> Result<String> {
         let params = params.into();
         params.replace(sql)
     }
@@ -223,22 +205,24 @@ impl Connection {
         self.inner.get_files(stage, local_file).await
     }
 
-    /// Starts a typed query. Use `?fields` to select the columns in read order.
-    pub fn query_as<T>(&self, sql: &str) -> ORMQueryBuilder<'_, T>
+    /// Builds a typed query. Use `?fields` to select the columns in read order.
+    /// Choose [`QueryBuilder::first`], [`QueryBuilder::all`] or [`QueryBuilder::iter`]
+    /// to execute it.
+    pub fn query_as<T>(&self, sql: &str) -> QueryBuilder<'_, T>
     where
         T: FromRow,
     {
-        ORMQueryBuilder::new(self, sql)
+        QueryBuilder::typed(self, sql)
     }
 
-    /// Starts a typed insert into `table_name`.
+    /// Builds a typed insert locally. Only [`InsertCursor::end`] sends SQL to the server.
     ///
     /// `table_name` is written into the generated `INSERT` as is, so it may be
     /// qualified (`db.table` or `catalog.db.table`) and quoted with backticks
     /// (`` `My Table` ``) or, in the default SQL dialect, double quotes. Anything
     /// that is not such a name, such as extra SQL or comments, is rejected with
     /// SQLSTATE `22023`. Values are always bound as parameters.
-    pub async fn insert<T>(&self, table_name: &str) -> Result<InsertCursor<'_, T>>
+    pub fn insert<T>(&self, table_name: &str) -> Result<InsertCursor<'_, T>>
     where
         T: ToRow,
     {
@@ -251,41 +235,6 @@ impl Connection {
             )));
         }
         Ok(InsertCursor::new(self, table_name.to_string(), field_names))
-    }
-}
-
-pub struct QueryCursor<T> {
-    iter: RowIterator,
-    _phantom: std::marker::PhantomData<T>,
-}
-
-impl<T> QueryCursor<T>
-where
-    T: FromRow,
-{
-    fn new(iter: RowIterator) -> Self {
-        Self {
-            iter,
-            _phantom: std::marker::PhantomData,
-        }
-    }
-
-    pub async fn fetch(&mut self) -> Result<Option<T>> {
-        use tokio_stream::StreamExt;
-        match self.iter.next().await {
-            Some(row) => T::from_row(row?)
-                .map(Some)
-                .map_err(|e| e.with_query_id(self.iter.query_id())),
-            None => Ok(None),
-        }
-    }
-
-    pub async fn fetch_all(mut self) -> Result<Vec<T>> {
-        let mut rows = Vec::new();
-        while let Some(row) = self.fetch().await? {
-            rows.push(row);
-        }
-        Ok(rows)
     }
 }
 
@@ -314,7 +263,7 @@ where
         }
     }
 
-    /// Buffer a row for insertion. A row containing a non-finite float is rejected.
+    /// Buffer a row for insertion. Non-finite floats bind as strings, even in nested values.
     pub async fn write(&mut self, row: &T) -> Result<()> {
         let values = row.to_values();
         if values.len() != self.field_names.len() {
@@ -323,14 +272,6 @@ where
                 self.field_names.len(),
                 values.len()
             )));
-        }
-        for (index, value) in values.iter().enumerate() {
-            if contains_non_finite_float(value) {
-                return Err(Error::bad_argument(format!(
-                    "cannot insert a non-finite float in ORM column {}",
-                    index + 1
-                )));
-            }
         }
         self.rows.push(values);
         Ok(())
@@ -357,26 +298,12 @@ where
         for values in self.rows {
             let json_values: Vec<serde_json::Value> =
                 values.into_iter().map(|v| v.to_json_value()).collect();
-            let params = Params::QuestionParams(json_values);
+            let params = Params::positional(json_values);
             let inserted = connection.exec(&sql).bind(params).await?;
             total_inserted += inserted;
         }
 
         Ok(total_inserted)
-    }
-}
-
-// serde_json replaces non-finite floats with null, which would silently change the row.
-fn contains_non_finite_float(value: &Value) -> bool {
-    match value {
-        Value::Number(NumberValue::Float32(value)) => !value.is_finite(),
-        Value::Number(NumberValue::Float64(value)) => !value.is_finite(),
-        Value::Array(values) | Value::Tuple(values) => values.iter().any(contains_non_finite_float),
-        Value::Map(entries) => entries
-            .iter()
-            .any(|(key, value)| contains_non_finite_float(key) || contains_non_finite_float(value)),
-        Value::Vector(values) => values.iter().any(|value| !value.is_finite()),
-        _ => false,
     }
 }
 
@@ -457,239 +384,14 @@ fn validate_table_name(table: &str) -> Result<()> {
     Ok(())
 }
 
-// ORM Query Builder
-pub struct ORMQueryBuilder<'a, T> {
-    connection: &'a Connection,
-    sql: String,
-    params: Option<Params>,
-    _phantom: std::marker::PhantomData<T>,
-}
-
-impl<'a, T> ORMQueryBuilder<'a, T>
-where
-    T: FromRow,
-{
-    fn new(connection: &'a Connection, sql: &str) -> Self {
-        Self {
-            connection,
-            sql: sql.to_string(),
-            params: None,
-            _phantom: std::marker::PhantomData,
-        }
+impl FromRow for Row {
+    fn query_field_names() -> Vec<&'static str> {
+        Vec::new()
     }
 
-    pub fn bind<P: Into<Params> + Send>(mut self, params: P) -> Self {
-        self.params = Some(params.into());
-        self
+    fn from_row(row: Row) -> Result<Self> {
+        Ok(row)
     }
-
-    /// Expands `?fields`, then runs the query like `Connection::query(..).iter()`,
-    /// so bound values follow the connection's `server_side_params` setting.
-    pub async fn execute(self) -> Result<QueryCursor<T>> {
-        let sql = replace_query_fields_placeholder(&self.sql, &T::query_field_names())?;
-        let mut query = QueryBuilder::new(self.connection, &sql);
-        query.params = self.params;
-        Ok(QueryCursor::new(query.iter().await?))
-    }
-}
-
-impl<'a, T> std::future::IntoFuture for ORMQueryBuilder<'a, T>
-where
-    T: FromRow + Send + 'a,
-{
-    type Output = Result<QueryCursor<T>>;
-    type IntoFuture =
-        std::pin::Pin<Box<dyn std::future::Future<Output = Self::Output> + Send + 'a>>;
-
-    fn into_future(self) -> Self::IntoFuture {
-        Box::pin(self.execute())
-    }
-}
-
-// Builder pattern for query operations
-pub struct QueryBuilder<'a> {
-    connection: &'a Connection,
-    sql: String,
-    params: Option<Params>,
-    statement: OnceLock<Option<Statement>>,
-}
-
-impl<'a> QueryBuilder<'a> {
-    fn new(connection: &'a Connection, sql: &str) -> Self {
-        Self {
-            connection,
-            sql: sql.to_string(),
-            params: None,
-            statement: OnceLock::new(),
-        }
-    }
-
-    pub fn bind<P: Into<Params> + Send>(mut self, params: P) -> Self {
-        self.params = Some(params.into());
-        self
-    }
-
-    pub fn is_dml(&self) -> bool {
-        statement_is_dml(self.statement())
-    }
-
-    pub async fn iter(self) -> Result<RowIterator> {
-        if let Some(params) = &self.params {
-            if self.should_use_server_side_params() {
-                let json_params = params.to_json_value();
-                return self
-                    .connection
-                    .inner
-                    .query_iter_with_params(&self.sql, Some(json_params))
-                    .await;
-            }
-        }
-        let sql = self.get_final_sql();
-        self.connection.inner.query_iter(&sql).await
-    }
-
-    pub async fn iter_ext(self) -> Result<RowStatsIterator> {
-        if let Some(params) = &self.params {
-            if self.should_use_server_side_params() {
-                let json_params = params.to_json_value();
-                return self
-                    .connection
-                    .inner
-                    .query_iter_ext_with_params(&self.sql, Some(json_params))
-                    .await;
-            }
-        }
-        let sql = self.get_final_sql();
-        self.connection.inner.query_iter_ext(&sql).await
-    }
-
-    pub async fn one(self) -> Result<Option<Row>> {
-        if let Some(params) = &self.params {
-            if self.should_use_server_side_params() {
-                let json_params = params.to_json_value();
-                let mut rows = self
-                    .connection
-                    .inner
-                    .query_iter_with_params(&self.sql, Some(json_params))
-                    .await?;
-                return match rows.next().await {
-                    Some(r) => Ok(Some(r?)),
-                    None => Ok(None),
-                };
-            }
-        }
-        let sql = self.get_final_sql();
-        self.connection.inner.query_row(&sql).await
-    }
-
-    pub async fn all(self) -> Result<Vec<Row>> {
-        if let Some(params) = &self.params {
-            if self.should_use_server_side_params() {
-                let json_params = params.to_json_value();
-                let rows = self
-                    .connection
-                    .inner
-                    .query_iter_with_params(&self.sql, Some(json_params))
-                    .await?;
-                return rows.collect().await;
-            }
-        }
-        let sql = self.get_final_sql();
-        self.connection.inner.query_all(&sql).await
-    }
-
-    fn should_use_server_side_params(&self) -> bool {
-        self.connection.inner.supports_server_side_params()
-            && !statement_has_dollar_placeholders(self.statement())
-    }
-
-    fn get_final_sql(&self) -> String {
-        match &self.params {
-            Some(params) => params.replace_with_statement(&self.sql, self.statement()),
-            None => self.sql.clone(),
-        }
-    }
-
-    fn statement(&self) -> Option<&Statement> {
-        self.statement
-            .get_or_init(|| parse_statement(&self.sql))
-            .as_ref()
-    }
-}
-
-// Builder pattern for execution operations
-pub struct ExecBuilder<'a> {
-    connection: &'a Connection,
-    sql: String,
-    params: Option<Params>,
-    statement: OnceLock<Option<Statement>>,
-}
-
-impl<'a> ExecBuilder<'a> {
-    fn new(connection: &'a Connection, sql: &str) -> Self {
-        Self {
-            connection,
-            sql: sql.to_string(),
-            params: None,
-            statement: OnceLock::new(),
-        }
-    }
-
-    pub fn bind<P: Into<Params> + Send>(mut self, params: P) -> Self {
-        self.params = Some(params.into());
-        self
-    }
-
-    pub async fn execute(self) -> Result<i64> {
-        if let Some(ref params) = self.params {
-            if self.should_use_server_side_params() {
-                let json_params = params.to_json_value();
-                return self
-                    .connection
-                    .inner
-                    .exec_with_params(&self.sql, Some(json_params))
-                    .await;
-            }
-        }
-        let sql = self.get_final_sql();
-        self.connection.inner.exec(&sql).await
-    }
-
-    fn should_use_server_side_params(&self) -> bool {
-        self.connection.inner.supports_server_side_params()
-            && !statement_has_dollar_placeholders(self.statement())
-    }
-
-    fn get_final_sql(&self) -> String {
-        match &self.params {
-            Some(params) => params.replace_with_statement(&self.sql, self.statement()),
-            None => self.sql.clone(),
-        }
-    }
-
-    fn statement(&self) -> Option<&Statement> {
-        self.statement
-            .get_or_init(|| parse_statement(&self.sql))
-            .as_ref()
-    }
-}
-
-impl<'a> std::future::IntoFuture for ExecBuilder<'a> {
-    type Output = Result<i64>;
-    type IntoFuture =
-        std::pin::Pin<Box<dyn std::future::Future<Output = Self::Output> + Send + 'a>>;
-
-    fn into_future(self) -> Self::IntoFuture {
-        Box::pin(self.execute())
-    }
-}
-
-fn statement_has_dollar_placeholders(statement: Option<&Statement>) -> bool {
-    if let Some(statement) = statement {
-        let mut visitor = PlaceholderVisitor::new();
-        return visitor.has_dollar_positions(statement);
-    }
-    false
 }
 
 /// A type that can be read from a query result row, used by `Connection::query_as`.
@@ -755,13 +457,13 @@ mod tests {
             quote_orm_columns(&fields)
         );
         assert_eq!(
-            Params::from((1, 7)).replace(&sql),
+            Params::from((1, 7)).replace(&sql).unwrap(),
             "INSERT INTO t (`User ID`, `有``?``号`) VALUES (1, 7)"
         );
         let sql = replace_query_fields_placeholder("SELECT ?fields FROM t WHERE id = ?", &fields)
             .unwrap();
         assert_eq!(
-            Params::from((7,)).replace(&sql),
+            Params::from((7,)).replace(&sql).unwrap(),
             "SELECT `User ID`, `有``?``号` FROM t WHERE id = 7"
         );
     }
@@ -845,17 +547,20 @@ mod tests {
     }
 
     #[test]
-    fn orm_detects_nested_non_finite_floats() {
-        let value = Value::Array(vec![Value::Tuple(vec![Value::Map(vec![(
-            "key".into(),
-            Value::Vector(vec![f32::INFINITY]),
-        )])])]);
-        assert!(contains_non_finite_float(&value));
-        assert!(!contains_non_finite_float(&Value::Array(vec![
-            1.0_f32.into(),
-            1.0_f64.into(),
+    fn orm_encodes_nested_non_finite_floats_as_text() {
+        let value = Value::Array(vec![Value::Tuple(vec![
+            Value::Map(vec![(
+                "key".into(),
+                Value::Vector(vec![f32::INFINITY, f32::NEG_INFINITY]),
+            )]),
+            f64::NAN.into(),
+            0.5_f64.into(),
             Value::Null,
-        ])));
+        ])]);
+        assert_eq!(
+            value.to_json_value(),
+            serde_json::json!([[{"key": ["inf", "-inf"]}, "NaN", 0.5, null]])
+        );
     }
 
     #[tokio::test]
@@ -879,9 +584,10 @@ mod tests {
             }
         }
 
-        let client = Client::new("lake://localhost/?login=disable&presign=off".to_owned());
+        let client =
+            Client::new("lake://localhost/?login=disable&presign=off").with_name("insert-test");
         let conn = client.get_conn().await.unwrap();
-        assert!(conn.insert::<Written>("db1.t").await.is_ok());
+        assert!(conn.insert::<Written>("db1.t").is_ok());
         fn expect_bad_argument<T>(result: Result<InsertCursor<'_, T>>, expected: &str) {
             assert!(
                 matches!(result, Err(ref error) if error.sql_state() == "22023" && error.to_string().contains(expected)),
@@ -889,13 +595,10 @@ mod tests {
             );
         }
         expect_bad_argument(
-            conn.insert::<Written>("t; DROP TABLE t").await,
+            conn.insert::<Written>("t; DROP TABLE t"),
             "invalid table name",
         );
-        expect_bad_argument(
-            conn.insert::<AllSkipped>("t").await,
-            "every field is marked",
-        );
+        expect_bad_argument(conn.insert::<AllSkipped>("t"), "every field is marked");
     }
 
     #[tokio::test]
@@ -913,19 +616,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_statement_is_dml() {
-        let insert = parse_statement("INSERT INTO t VALUES (1)");
-        let update = parse_statement("SETTINGS(max_threads = 1) UPDATE t SET a = 1");
-        let query = parse_statement("SELECT * FROM t");
-
-        assert!(statement_is_dml(insert.as_ref()));
-        assert!(statement_is_dml(update.as_ref()));
-        assert!(!statement_is_dml(query.as_ref()));
-    }
-
     #[tokio::test]
-    async fn cursor_conversion_names_the_query() {
+    async fn typed_conversion_names_the_query() {
+        use crate::RowIterator;
+        use tokio_stream::StreamExt;
         struct NeedsNumber;
         impl FromRow for NeedsNumber {
             fn query_field_names() -> Vec<&'static str> {
@@ -942,9 +636,11 @@ mod tests {
             Box::pin(tokio_stream::iter(vec![Ok(row)])),
         )
         .with_query_id(Some("q".into()));
-        let err = QueryCursor::<NeedsNumber>::new(rows)
-            .fetch()
+        let err = rows
+            .into_typed::<NeedsNumber>()
+            .next()
             .await
+            .unwrap()
             .err()
             .unwrap();
         assert_eq!((err.sql_state(), err.query_id()), ("22000", Some("q")));

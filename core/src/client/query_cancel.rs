@@ -50,7 +50,7 @@ impl APIClient {
         let Some(mut target) = target else {
             return self.kill_query_by_sql(query_id).await;
         };
-        let deadline = tokio::time::Instant::now() + self.kill_registration_wait();
+        let deadline = tokio::time::Instant::now().checked_add(self.kill_registration_wait());
         let mut delay = Duration::from_millis(50);
         let mut earlier_attempts = 0;
         loop {
@@ -59,11 +59,13 @@ impl APIClient {
                 .await
                 .map_err(|error| error.add_attempts(earlier_attempts));
             let error = match result {
-                Err(e) if target.retry_not_found && is_query_not_found(&e, query_id) => e,
+                Err(e) if target.retry_not_found && e.is_registration_miss(query_id) => e,
                 result => return result,
             };
             earlier_attempts = error.attempts();
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = deadline.map_or(delay, |end| {
+                end.saturating_duration_since(tokio::time::Instant::now())
+            });
             if remaining.is_zero() {
                 return Err(error);
             }
@@ -226,26 +228,4 @@ fn detached_outcome(state: &str) -> Result<()> {
             "KILL QUERY did not complete successfully (state: {state})"
         )))
     }
-}
-
-fn is_query_not_found(error: &Error, query_id: &str) -> bool {
-    let ErrorKind::HttpStatus {
-        status: StatusCode::NOT_FOUND,
-        body,
-        error,
-    } = error.kind()
-    else {
-        return false;
-    };
-    let prefix = format!("Query ID {query_id} not found on node ");
-    if error
-        .as_ref()
-        .is_some_and(|e| e.message.starts_with(&prefix))
-    {
-        return true;
-    }
-    if body.starts_with(&prefix) {
-        return true;
-    }
-    false
 }

@@ -22,14 +22,14 @@ async fn set_timezone() {
     let client = Client::new(dsn.to_string());
     let conn = client.get_conn().await.unwrap();
 
-    let row = conn.query("select timezone()").one().await.unwrap();
+    let row = conn.query("select timezone()").first().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (String,) = row.try_into().unwrap();
     assert_eq!(val, "UTC");
 
     conn.exec("set timezone='Europe/London'").await.unwrap();
-    let row = conn.query("select timezone()").one().await.unwrap();
+    let row = conn.query("select timezone()").first().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (String,) = row.try_into().unwrap();
@@ -42,7 +42,7 @@ async fn set_timezone_with_dsn() {
     let client = Client::new(format!("{dsn}&timezone=Europe/London"));
     let conn = client.get_conn().await.unwrap();
 
-    let row = conn.query("select timezone()").one().await.unwrap();
+    let row = conn.query("select timezone()").first().await.unwrap();
     assert!(row.is_some());
     let row = row.unwrap();
     let (val,): (String,) = row.try_into().unwrap();
@@ -66,7 +66,7 @@ async fn change_password_and_reconnect() {
     user_dsn.set_username("u1").unwrap();
     user_dsn.set_password(Some("p1")).unwrap();
     let user_conn = Client::new(user_dsn.to_string()).get_conn().await.unwrap();
-    assert!(user_conn.query("select 1").one().await.unwrap().is_some());
+    assert!(user_conn.query("select 1").first().await.unwrap().is_some());
     user_conn.close().await.unwrap();
 
     assert_eq!(
@@ -76,7 +76,7 @@ async fn change_password_and_reconnect() {
 
     user_dsn.set_password(Some("p2")).unwrap();
     let user_conn = Client::new(user_dsn.to_string()).get_conn().await.unwrap();
-    let row = user_conn.query("select 1").one().await.unwrap().unwrap();
+    let row = user_conn.query("select 1").first().await.unwrap().unwrap();
     let (val,): (i64,) = row.try_into().unwrap();
     assert_eq!(val, 1);
     user_conn.close().await.unwrap();

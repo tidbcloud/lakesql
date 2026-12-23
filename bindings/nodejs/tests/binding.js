@@ -65,6 +65,35 @@ Then("Select string {string} should be equal to {string}", async function (input
 });
 
 Then("Select params binding", async function () {
+  for (const [sql, params] of [
+    ["SELECT ?, ?", [1]],
+    ["SELECT :id", { id: 1, unused: 2 }],
+    ["SELECT 1", [8, 4]],
+    ["SELECT $1, ?", [1]],
+  ]) {
+    await assert.rejects(this.conn.queryRow(sql, params), (err) => {
+      assert.equal(err.sqlState, "22023", err.message);
+      assert.equal(err.attempts, 0);
+      assert.equal(err.queryId, undefined);
+      return true;
+    });
+  }
+
+  for (const empty of [[], {}]) {
+    assert.deepEqual((await this.conn.queryAll("SELECT 1", empty))[0].values(), [1]);
+    assert.equal(this.conn.formatSql("SELECT (", empty), "SELECT (");
+  }
+  assert.equal(this.conn.formatSql("SELECT $1 FROM @s WHERE $1 > :min", { min: 3 }), "SELECT $1 FROM @s WHERE $1 > 3");
+  assert.equal(this.conn.formatSql("SELECT ?", [[]]), "SELECT []");
+  {
+    const floats = [NaN, Infinity, -Infinity, null];
+    assert.equal(this.conn.formatSql("SELECT ?, ?, ?, ?", floats), "SELECT 'NaN', 'inf', '-inf', NULL");
+    const row = await this.conn.queryRow("SELECT ?, ?, ?, ?", floats);
+    assert.deepEqual(row.values(), ["NaN", "inf", "-inf", null]);
+    assert.equal(this.conn.formatSql("SELECT ?", [[0.5, NaN]]), "SELECT [0.5, 'NaN']");
+    const nested = await this.conn.queryRow("SELECT as_string(get(?, 'score'))", [{ score: NaN }]);
+    assert.deepEqual(nested.values(), ["NaN"]);
+  }
   {
     const date = new Date("2025-01-01T12:00:00.123+05:30");
     const expected = "2025-01-01 06:30:00.123000+00:00";

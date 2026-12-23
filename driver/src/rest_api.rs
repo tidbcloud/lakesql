@@ -25,11 +25,12 @@ use tokio_stream::Stream;
 
 use crate::client::LoadMethod;
 use crate::conn::{ConnectionInfo, Reader};
+use crate::{RowIterator, RowStatsIterator};
 use lake_client::schema::{Schema, SchemaRef};
 use lake_client::Pages;
 use lake_client::{APIClient, ResultFormatSettings};
 use lake_driver_core::error::{Error, Result};
-use lake_driver_core::rows::{Row, RowIterator, RowStatsIterator, RowWithStats, Rows, ServerStats};
+use lake_driver_core::rows::{Row, RowWithStats, Rows, ServerStats};
 
 const LOAD_PLACEHOLDER: &str = "@_databend_load";
 
@@ -138,18 +139,8 @@ impl RestAPIConnection {
         self.client.server_side_params_enabled()
     }
 
-    pub(crate) async fn exec(&self, sql: &str) -> Result<i64> {
+    pub(crate) async fn exec(&self, sql: &str, params: Option<serde_json::Value>) -> Result<i64> {
         info!("exec");
-        let page = self.client.query_all(sql, None).await?;
-        Ok(page.stats.progresses.write_progress.rows as i64)
-    }
-
-    pub(crate) async fn exec_with_params(
-        &self,
-        sql: &str,
-        params: Option<serde_json::Value>,
-    ) -> Result<i64> {
-        info!("exec with params");
         let page = self.client.query_all(sql, params).await?;
         Ok(page.stats.progresses.write_progress.rows as i64)
     }
@@ -159,37 +150,15 @@ impl RestAPIConnection {
     }
 
     pub(crate) async fn query_iter(&self, sql: &str) -> Result<RowIterator> {
-        info!("query iter");
-        let rows_with_progress = self.query_iter_ext(sql).await?;
-        let rows = rows_with_progress.filter_rows().await?;
-        Ok(rows)
+        Ok(self.query_iter_ext(sql, None).await?.filter_rows())
     }
 
-    pub(crate) async fn query_iter_ext(&self, sql: &str) -> Result<RowStatsIterator> {
-        info!("query iter ext");
-        let pages = self.client.start_query(sql, true, None).await?;
-        let (schema, rows) = RestAPIRows::from_pages(pages).await?;
-        let query_id = rows.query_id.clone();
-        Ok(RowStatsIterator::new(Arc::new(schema), Box::pin(rows)).with_query_id(query_id))
-    }
-
-    pub(crate) async fn query_iter_with_params(
-        &self,
-        sql: &str,
-        params: Option<serde_json::Value>,
-    ) -> Result<RowIterator> {
-        info!("query iter with params");
-        let rows_with_progress = self.query_iter_ext_with_params(sql, params).await?;
-        let rows = rows_with_progress.filter_rows().await?;
-        Ok(rows)
-    }
-
-    pub(crate) async fn query_iter_ext_with_params(
+    pub(crate) async fn query_iter_ext(
         &self,
         sql: &str,
         params: Option<serde_json::Value>,
     ) -> Result<RowStatsIterator> {
-        info!("query iter ext with params");
+        info!("query iter ext");
         let pages = self.client.start_query(sql, true, params).await?;
         let (schema, rows) = RestAPIRows::from_pages(pages).await?;
         let query_id = rows.query_id.clone();
@@ -263,7 +232,7 @@ impl RestAPIConnection {
     }
 }
 
-pub struct RestAPIRows {
+struct RestAPIRows {
     pages: Pages,
     query_id: Option<String>,
 
@@ -308,13 +277,14 @@ impl RestAPIRows {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<RowWithStats>>> {
-        // With one row left, poll `pages` first so it can finalize before the last row.
-        if self.data.len() > 1 {
+        // Finalize before yielding the last row, but never fetch another data
+        // page while a row is available: first() may stop at this row.
+        let buffered = self.data.len() + self.rows.len();
+        if buffered > 1 || (buffered == 1 && self.pages.has_next_page()) {
             if let Some(data) = self.data.pop_front() {
                 let row = Row::try_from((self.schema.clone(), data, &self.settings))?;
                 return Poll::Ready(Some(Ok(RowWithStats::Row(row))));
             }
-        } else if self.rows.len() > 1 {
             if let Some(row) = self.rows.pop_front() {
                 return Poll::Ready(Some(Ok(RowWithStats::Row(row))));
             }
@@ -379,7 +349,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    /// Answer every request with `body`, a finished query response.
+    /// Return `body` on submission and fail any request for a later data page.
     async fn serve(body: String) -> (u16, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -406,6 +376,11 @@ mod tests {
                         }
                     }
                 }
+                let body = if request.starts_with(b"GET /v1/query/server-id/page/") {
+                    "invalid page"
+                } else {
+                    body.as_str()
+                };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -416,10 +391,8 @@ mod tests {
         (port, server)
     }
 
-    /// A connection to a server that answers every query with `data` in
-    /// two Int32 columns, as the query `server-id`.
-    async fn connect(data: serde_json::Value) -> (RestAPIConnection, tokio::task::JoinHandle<()>) {
-        let body = serde_json::json!({
+    fn response(data: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
             "id": "server-id",
             "schema": [{"name": "a", "type": "Int32"}, {"name": "b", "type": "Int32"}],
             "data": data,
@@ -432,13 +405,76 @@ mod tests {
             },
             "next_uri": null
         })
-        .to_string();
-        let (port, server) = serve(body).await;
+    }
+
+    #[tokio::test]
+    async fn first_stops_at_a_single_row_page() {
+        let mut body = response(serde_json::json!([["1", "2"]]));
+        body["next_uri"] = serde_json::json!("/v1/query/server-id/page/1");
+        let (port, server) = serve(body.to_string()).await;
+        let dsn = format!("lake://127.0.0.1:{port}/default?sslmode=disable&login=disable");
+        let conn = crate::Client::new(dsn).get_conn().await.unwrap();
+        for query in [
+            conn.query("SELECT 1, 2"),
+            conn.query("SELECT ?, 2").bind((1,)),
+        ] {
+            let row = query.first().await.unwrap().unwrap();
+            let values: (i32, i32) = row.try_into().unwrap();
+            assert_eq!(values, (1, 2));
+        }
+        // Manual FromRow without TryFrom<Row>: typed reads must use FromRow directly.
+        struct Pair(i32, i32);
+        impl crate::FromRow for Pair {
+            fn query_field_names() -> Vec<&'static str> {
+                vec!["a", "b"]
+            }
+            fn from_row(row: Row) -> Result<Self> {
+                let (a, b) = row.try_into()?;
+                Ok(Self(a, b))
+            }
+        }
+        let typed = || {
+            conn.query_as::<Pair>("SELECT ?fields FROM t WHERE a = ?")
+                .bind((1,))
+        };
+        let Pair(a, b) = typed().first().await.unwrap().unwrap();
+        assert_eq!((a, b), (1, 2));
+        assert!(typed().all().await.is_err());
+        assert!(conn.query("SELECT 1, 2").all().await.is_err());
+        server.abort();
+    }
+
+    async fn connect(data: serde_json::Value) -> (RestAPIConnection, tokio::task::JoinHandle<()>) {
+        let (port, server) = serve(response(data).to_string()).await;
         let dsn = format!("lake://127.0.0.1:{port}/default?sslmode=disable&login=disable");
         let conn = RestAPIConnection::try_create(&dsn, "test".to_string())
             .await
             .unwrap();
         (conn, server)
+    }
+
+    #[tokio::test]
+    async fn first_stops_before_a_later_decode_error() {
+        for (data, expected) in [
+            (serde_json::json!([]), None),
+            (
+                serde_json::json!([["1", "2"], ["invalid", "3"]]),
+                Some((1, 2)),
+            ),
+        ] {
+            let (port, server) = serve(response(data).to_string()).await;
+            let conn = crate::Client::new(format!(
+                "lake://127.0.0.1:{port}/default?sslmode=disable&login=disable"
+            ))
+            .get_conn()
+            .await
+            .unwrap();
+            let row = conn.query("SELECT 1, 2").first().await.unwrap();
+            assert_eq!(row.map(|r| <(i32, i32)>::try_from(r).unwrap()), expected);
+            let all = conn.query("SELECT 1, 2").all().await;
+            assert_eq!(all.is_err(), expected.is_some());
+            server.abort();
+        }
     }
 
     #[tokio::test]
