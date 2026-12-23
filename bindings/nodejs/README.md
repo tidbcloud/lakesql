@@ -87,6 +87,17 @@ remaining pages, so consume the full result to observe errors on later pages.
 Non-finite numbers bind as the strings `NaN`, `inf` and `-inf`, not SQL `NULL`.
 Use `SELECT ?::DOUBLE` to request a floating-point result.
 
+### 64-bit integers
+
+**Breaking change:** `BIGINT` values are returned as `BigInt`, like
+`BIGINT UNSIGNED`, so values beyond `Number.MAX_SAFE_INTEGER` are no longer
+rounded. Use BigInt arithmetic, or `Number(value)` when the value is known to be
+small. This also applies inside arrays, maps and tuples.
+
+`BigInt` parameters bind exactly. Values outside the 64-bit range up to 128 bits
+bind as decimal text, so insert them into a `DECIMAL` column or cast them.
+Larger values are rejected.
+
 ### Query ID tracking
 
 On a REST connection, `conn.lastQueryId()` is synchronous. Once the driver
