@@ -57,6 +57,7 @@ def _(context):
     if os.getenv("QUERY_RESULT_FORMAT") == "arrow":
         dsn += "&query_result_format=arrow"
     client = tidbcloudlake_driver.BlockingLakeClient(dsn)
+    context.dsn = dsn
     context.client = client
     context.cursor = client.cursor()
 
@@ -407,54 +408,58 @@ def test_temp_table(context, by_close):
 
 @then("Load file with Stage and Select should be equal")
 def _(context):
-    print("SKIP")
+    context.scenario.skip("Cursor does not expose load_file")
 
 
 @then("Load file with Streaming and Select should be equal")
 def _(context):
-    print("SKIP")
+    context.scenario.skip("Cursor does not expose load_file")
 
 
 @then("last_query_id should return query ID after execution")
 def _(context):
-    print("SKIP ")
+    context.scenario.skip("Cursor does not expose last_query_id")
 
 
 @then("SQL error should report code, SQLSTATE and query ID")
 def _(context):
-    print("SKIP")
+    try:
+        context.cursor.execute("SELECT * FROM missing_table_for_error_attributes")
+    except tidbcloudlake_driver.Error as err:
+        assert (err.code, err.sqlstate) == (1025, "42P01"), err
+        assert err.query_id and err.attempts == 1, err
+    else:
+        raise AssertionError("expected an unknown table error")
 
 
 @then("killQuery should return error for non-existent query ID")
 def _(context):
-    print("SKIP")
+    context.scenario.skip("Cursor does not expose kill_query")
 
 
 @then("killQuery from another connection should cancel the query")
 def _(context):
-    print("SKIP: cursor does not expose kill_query")
+    context.scenario.skip("Cursor does not expose kill_query")
 
 
 @then("Query should not timeout")
 def _(context):
-    dsn = os.getenv(
-        "TEST_LAKE_DSN",
-        "lake://root:@localhost:8000/?sslmode=disable&wait_time_secs=3",
-    )
+    separator = "&" if "?" in context.dsn else "?"
+    dsn = f"{context.dsn}{separator}wait_time_secs=3"
     client = tidbcloudlake_driver.BlockingLakeClient(dsn)
 
     N = 10000
     cursor = client.cursor()
-    cursor.execute("set http_handler_result_timeout_secs=3")
+    cursor.execute("set http_handler_result_timeout_secs=6")
 
-    sql = "select * from numbers(1000000000)"
+    sql = "select * from numbers(100000000)"
     cursor.execute(sql)
     batch = cursor.fetchmany(N)
     assert len(batch) == N
     time.sleep(10)
     for i in range(3):
         batch = cursor.fetchmany(N)
-    assert len(batch) == N
+        assert len(batch) == N
 
 
 @then("Drop result set should close it")

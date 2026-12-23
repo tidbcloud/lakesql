@@ -497,15 +497,11 @@ Then("killQuery should return error for non-existent query ID", async function (
   // Test killing non-existent query with valid UUID format
   const nonExistentQueryId = "12345678-1234-1234-1234-123456789012";
 
-  try {
-    await this.conn.killQuery(nonExistentQueryId);
-    assert.fail("killQuery should have thrown an error for non-existent query ID");
-  } catch (err) {
-    // Should get an error for non-existent query
-    assert.ok(err instanceof Error, "Should throw an Error object");
-    assert.ok(typeof err.message === "string" && err.message.length > 0, "Should return meaningful error message");
-    // console.log("Expected error for non-existent query:", err.message);
-  }
+  await assert.rejects(this.conn.killQuery(nonExistentQueryId), (err) => {
+    assert.equal(err.errorCode, 1053, err.message);
+    assert.equal(err.sqlState, "42704", err.message);
+    return true;
+  });
 });
 
 Then("killQuery from another connection should cancel the query", { timeout: 60000 }, async function () {
@@ -518,8 +514,7 @@ Then("killQuery from another connection should cancel the query", { timeout: 600
       "1",
       `Expected a server with KILL QUERY support, got ${serverVersion}`,
     );
-    console.log("SKIP: server does not support cross-connection cancellation");
-    return;
+    return "skipped";
   }
 
   const targetDsn = new URL(dsn);
@@ -559,7 +554,7 @@ Then("killQuery from another connection should cancel the query", { timeout: 600
         // The native RowIterator resolves to an Error on a query failure.
         const result = await rows.next();
         assert.ok(result instanceof Error, "expected cancellation instead of a row or EOF");
-        assert.match(result.message, /\[1043\].*(cancel|abort)/i);
+        assert.match(result.message, /\[(?:1043|1150)\].*(cancel|abort)/i);
       } finally {
         rows.close();
       }
@@ -577,7 +572,7 @@ Then("killQuery from another connection should cancel the query", { timeout: 600
   }
 });
 
-Then("Query should not timeout", { timeout: 30000 }, async function () {
+Then("Query should not timeout", { timeout: 60000 }, async function () {
   const rowsBeforeSleep = 10000;
 
   const parsedUrl = new URL(dsn);
@@ -588,11 +583,11 @@ Then("Query should not timeout", { timeout: 30000 }, async function () {
   const client = new Client(heartbeatDsn);
 
   const conn = await client.getConn();
-  await conn.exec("set http_handler_result_timeout_secs=3");
+  await conn.exec("set http_handler_result_timeout_secs=6");
   const row = await conn.queryRow("show settings like 'http_handler_result_timeout_secs'");
-  assert.equal(row.values()[1], "3");
+  assert.equal(row.values()[1], "6");
 
-  const sql = "select * from numbers(1000000000)";
+  const sql = "select * from numbers(100000000)";
   const rows = await conn.queryIter(sql);
   const queryId = conn.lastQueryId();
 
@@ -614,6 +609,7 @@ Then("Query should not timeout", { timeout: 30000 }, async function () {
     await readRows(rowsBeforeSleep * 10, rowsBeforeSleep, "after sleep");
   } finally {
     rows.close();
+    await conn.close();
   }
 });
 

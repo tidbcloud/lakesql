@@ -24,107 +24,49 @@ jobs:
         working-directory: bindings/python
         run: ruff format --check .
 
-  build:
-    name: build-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.wheel }}
+  # Only the Linux x86_64 wheels are consumed by tests. Other platforms still
+  # build here and must succeed before the release workflow can publish.
+  build_linux_abi3:
+    name: build-linux-x86_64-py39-abi
     needs: check
-    runs-on: ${{ matrix.runner }}
+    uses: ./.github/workflows/build.python.yml
+    with:
+      platform: linux-x86_64
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-latest
+      wheel: py39-abi
+
+  build_linux_cp38:
+    name: build-linux-x86_64-cp38
+    needs: check
+    uses: ./.github/workflows/build.python.yml
+    with:
+      platform: linux-x86_64
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-latest
+      wheel: cp38
+
+  build_other:
+    name: build-${{ matrix.platform }}-${{ matrix.wheel }}
+    needs: check
     strategy:
       matrix:
         include:
-          - os: linux
-            arch: x86_64
-            target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-            wheel: py39-abi
-          - os: linux
-            arch: x86_64
-            target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-            wheel: cp38
-          - os: linux
-            arch: aarch64
-            target: aarch64-unknown-linux-gnu
-            runner: ubuntu-latest
-            wheel: py39-abi
-          - os: linux
-            arch: aarch64
-            target: aarch64-unknown-linux-gnu
-            runner: ubuntu-latest
-            wheel: cp38
-          # FIXME: Windows build is broken
-          # - os: windows
-          #   arch: x86_64
-          #   target: x86_64-pc-windows-msvc
-          #   runner: windows-latest
-          - os: macos
-            arch: x86_64
-            target: x86_64-apple-darwin
-            runner: macos-latest
-            wheel: py39-abi
-          - os: macos
-            arch: x86_64
-            target: x86_64-apple-darwin
-            runner: macos-latest
-            wheel: cp38
-          - os: macos
-            arch: aarch64
-            target: aarch64-apple-darwin
-            runner: macos-latest
-            wheel: py39-abi
-          - os: macos
-            arch: aarch64
-            target: aarch64-apple-darwin
-            runner: macos-latest
-            wheel: cp38
-    steps:
-      - uses: actions/checkout@v6
-      - name: Get opts
-        id: opts
-        shell: bash
-        run: |
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            base_args="--strip --out dist"
-          else
-            base_args="--release --strip --out dist"
-          fi
-          if [[ "${{ matrix.wheel }}" == "py39-abi" ]]; then
-            wheel_args="--features py39-abi --interpreter python3.9"
-          else
-            wheel_args="--no-default-features --features cp38 --interpreter python3.8"
-          fi
-          echo "BUILD_ARGS=${base_args} ${wheel_args}" >> "$GITHUB_OUTPUT"
-          if [[ "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
-            echo "MANYLINUX=2_28" >> "$GITHUB_OUTPUT"
-          else
-            echo "MANYLINUX=auto" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Setup Rust toolchain
-        uses: ./.github/actions/setup
-        with:
-          cache-key: bindings-python-${{ matrix.os }}-${{ matrix.arch }}
-          target: ${{ matrix.target }}
-      - name: Setup Python 3.8 (cp38 wheels)
-        if: matrix.wheel == 'cp38' && matrix.os != 'linux'
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.8"
-      - name: Build wheels
-        uses: PyO3/maturin-action@v1
-        with:
-          working-directory: bindings/python
-          target: ${{ matrix.target }}
-          manylinux: ${{ steps.opts.outputs.MANYLINUX }}
-          sccache: "true"
-          args: ${{ steps.opts.outputs.BUILD_ARGS }}
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: bindings-python-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.wheel }}
-          path: bindings/python/dist/*.whl
+          - { platform: linux-aarch64, target: aarch64-unknown-linux-gnu, runner: ubuntu-latest, wheel: py39-abi }
+          - { platform: linux-aarch64, target: aarch64-unknown-linux-gnu, runner: ubuntu-latest, wheel: cp38 }
+          # Reuse one macOS runner and Cargo target directory for both wheels per architecture.
+          - { platform: macos-x86_64, target: x86_64-apple-darwin, runner: macos-latest, wheel: both }
+          - { platform: macos-aarch64, target: aarch64-apple-darwin, runner: macos-latest, wheel: both }
+    uses: ./.github/workflows/build.python.yml
+    with:
+      platform: ${{ matrix.platform }}
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.runner }}
+      wheel: ${{ matrix.wheel }}
 
   integration:
     name: integration-${{ matrix.pyver }}-${{matrix.body}}
-    needs: build
+    needs: [build_linux_abi3, build_linux_cp38]
     # `ubuntu-latest` migrated to Ubuntu 26.04 on 2026-11-18 and
     # actions/python-versions publishes no CPython 3.8/3.9 builds for it,
     # so those two interpreters stay on ubuntu-24.04.
@@ -173,6 +115,11 @@ jobs:
           else
             pip install artifacts/*abi3*.whl
           fi
+      - name: Check installed wheel type hints
+        if: matrix.pyver == '3.12' && matrix.body == 'json'
+        run: |
+          python -m pip install mypy==2.5.0
+          python -m mypy --strict bindings/python/tests/check_typing.py
       - name: Test AsyncIO
         working-directory: bindings/python
         run: behave tests/asyncio

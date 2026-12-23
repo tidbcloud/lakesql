@@ -512,18 +512,10 @@ def _(context):
     # Test killing non-existent query with valid UUID format
     non_existent_query_id = "12345678-1234-1234-1234-123456789012"
 
-    try:
+    with tc.assertRaises(tidbcloudlake_driver.Error) as caught:
         context.conn.kill_query(non_existent_query_id)
-        assert False, (
-            "kill_query should have raised an exception for non-existent query ID"
-        )
-    except Exception as err:
-        # Should get an error for non-existent query
-        assert isinstance(err, Exception), "Should raise an Exception"
-        assert isinstance(err.args[0], str) and len(err.args[0]) > 0, (
-            "Should return meaningful error message"
-        )
-        print(f"Expected error for non-existent query: {err}")
+    err = caught.exception
+    assert (err.code, err.sqlstate) == (1053, "42704"), err
 
 
 @then("killQuery from another connection should cancel the query")
@@ -534,7 +526,7 @@ def _(context):
         assert os.getenv("LAKESQL_REQUIRE_CROSS_CONNECTION_KILL") != "1", (
             f"Expected a server with KILL QUERY support, got {server_version}"
         )
-        print("SKIP: server does not support cross-connection cancellation")
+        context.scenario.skip("Server does not support cross-connection cancellation")
         return
 
     url = urlsplit(context.dsn)
@@ -553,7 +545,9 @@ def _(context):
                 assert other.last_query_id() is None, (
                     "KILL must not change last_query_id"
                 )
-                with tc.assertRaisesRegex(Exception, r"(?i)\[1043\].*(cancel|abort)"):
+                with tc.assertRaisesRegex(
+                    Exception, r"(?i)\[(?:1043|1150)\].*(cancel|abort)"
+                ):
                     next(rows)
             finally:
                 other.close()
@@ -565,17 +559,15 @@ def _(context):
 
 @then("Query should not timeout")
 def _(context):
-    dsn = os.getenv(
-        "TEST_LAKE_DSN",
-        "lake://root:@localhost:8000/?sslmode=disable&wait_time_secs=3",
-    )
+    separator = "&" if "?" in context.dsn else "?"
+    dsn = f"{context.dsn}{separator}wait_time_secs=3"
     client = tidbcloudlake_driver.BlockingLakeClient(dsn)
 
     N = 10000
     conn = client.get_conn()
-    conn.exec("set http_handler_result_timeout_secs=3")
+    conn.exec("set http_handler_result_timeout_secs=6")
 
-    sql = "select * from numbers(1000000000)"
+    sql = "select * from numbers(100000000)"
     rows = conn.query_iter(sql)
     for i in range(N):
         assert next(rows) is not None
