@@ -115,6 +115,21 @@ Naive datetimes bind without a timezone; aware datetimes include their UTC
 _offset_ at that instant. For example, a datetime at noon in UTC+05:30 binds
 as `2025-01-01 12:00:00.000000+05:30`. String inputs are not reformatted.
 
+Integers beyond the `Int64` range with up to 76 digits, and finite
+`decimal.Decimal` parameters that fit `DECIMAL(76, s)`, bind as exact JSON
+numbers instead of being rounded through `float`. Client-side binding renders
+them as numeric literals, so `SELECT ?` returns a `Decimal` or `int` with every
+digit. Decimals use fixed-point digits, for example `Decimal("1E+3")` as `1000`,
+so they are not parsed as `DOUBLE` exponent literals. Values that cannot be
+exact on the server, such as `Decimal("1E-1000")`, integers with more than 76
+digits and non-finite values, convert through `float` as before.
+
+Server-side binding currently converts fractional numbers and integers beyond
+the 64-bit ranges to `DOUBLE`. For exact values, add `server_side_params=disable`
+to the DSN.
+
+Cursor `executemany()` writes Decimals and large integers as exact CSV text.
+
 ### Parameter validation
 
 For SQL the driver can parse, missing, unused or mixed parameters raise
