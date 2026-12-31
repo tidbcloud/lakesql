@@ -130,7 +130,16 @@ pub enum TimeOption {
 
 impl TryFrom<&str> for TimeOption {
     type Error = anyhow::Error;
+
     fn try_from(s: &str) -> anyhow::Result<Self> {
+        s.parse()
+    }
+}
+
+impl std::str::FromStr for TimeOption {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> anyhow::Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "server" => Ok(TimeOption::Server),
             "local" => Ok(TimeOption::Local),

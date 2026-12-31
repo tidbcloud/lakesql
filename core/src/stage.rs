@@ -27,7 +27,16 @@ impl std::fmt::Display for StageLocation {
 
 impl TryFrom<&str> for StageLocation {
     type Error = Error;
+
     fn try_from(s: &str) -> Result<Self> {
+        s.parse()
+    }
+}
+
+impl std::str::FromStr for StageLocation {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
         if !s.starts_with('@') {
             return Err(Error::bad_argument(format!("Invalid stage location: {s}")));
         }

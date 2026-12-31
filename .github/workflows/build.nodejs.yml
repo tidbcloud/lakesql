@@ -10,6 +10,9 @@ on:
         type: string
         required: true
 
+permissions:
+  contents: read
+
 jobs:
   binary:
     runs-on: ${{ inputs.runner }}
@@ -19,6 +22,8 @@ jobs:
         uses: ./.github/actions/setup
         with:
           cache-key: bindings-nodejs-${{ inputs.target }}
+          # Zig 0.11 rejects Rust 1.101's -mfix-cortex-a53-843419 on Linux ARM64.
+          toolchain: ${{ startsWith(inputs.target, 'aarch64-unknown-linux-') && '1.100.1' || 'stable' }}
           target: ${{ inputs.target }}
       - name: Setup node
         uses: actions/setup-node@v6
@@ -26,7 +31,7 @@ jobs:
           node-version: "22"
       - name: Install ziglang
         if: contains(inputs.target, '-unknown-linux-')
-        uses: goto-bus-stop/setup-zig@v2
+        uses: goto-bus-stop/setup-zig@abea47f85e598557f500fa1fd2ab7464fcb39406 # v2
         with:
           version: 0.11.0
       - name: Corepack

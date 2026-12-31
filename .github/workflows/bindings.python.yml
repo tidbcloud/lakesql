@@ -4,6 +4,9 @@ on:
   workflow_call:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -52,8 +55,8 @@ jobs:
     strategy:
       matrix:
         include:
-          - { platform: linux-aarch64, target: aarch64-unknown-linux-gnu, runner: ubuntu-latest, wheel: py39-abi }
-          - { platform: linux-aarch64, target: aarch64-unknown-linux-gnu, runner: ubuntu-latest, wheel: cp38 }
+          - { platform: linux-aarch64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, wheel: py39-abi }
+          - { platform: linux-aarch64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, wheel: cp38 }
           # Reuse one macOS runner and Cargo target directory for both wheels per architecture.
           - { platform: macos-x86_64, target: x86_64-apple-darwin, runner: macos-latest, wheel: both }
           - { platform: macos-aarch64, target: aarch64-apple-darwin, runner: macos-latest, wheel: both }
@@ -92,7 +95,7 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.pyver }}
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
