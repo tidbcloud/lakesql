@@ -9,6 +9,9 @@ inputs:
     description: "the rust cache key suffix"
     required: false
     default: ""
+  toolchain:
+    description: Rust toolchain for this build
+    default: stable
   target:
     description: "the rust target to build"
     required: false
@@ -17,11 +20,16 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       id: toolchain
       with:
-        toolchain: stable
+        toolchain: ${{ inputs.toolchain }}
         targets: ${{ inputs.target }}
+
+    - name: Override rust-toolchain.toml for versioned builds
+      if: inputs.toolchain != 'stable'
+      shell: bash
+      run: echo "RUSTUP_TOOLCHAIN=${{ steps.toolchain.outputs.name }}" >> "$GITHUB_ENV"
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.10

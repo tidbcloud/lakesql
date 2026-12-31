@@ -19,6 +19,8 @@ jobs:
         uses: ./.github/actions/setup
         with:
           cache-key: bindings-nodejs-${{ inputs.target }}
+          # Zig 0.11 rejects Rust 1.101's -mfix-cortex-a53-843419 on Linux ARM64.
+          toolchain: ${{ startsWith(inputs.target, 'aarch64-unknown-linux-') && '1.100.1' || 'stable' }}
           target: ${{ inputs.target }}
       - name: Setup node
         uses: actions/setup-node@v6
